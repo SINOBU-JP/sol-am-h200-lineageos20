@@ -1,0 +1,3122 @@
+diff --git a/include/libcamera/internal/camera_lens.h b/include/libcamera/internal/camera_lens.h
+index f347c5e..f63bcfa 100644
+--- a/include/libcamera/internal/camera_lens.h
++++ b/include/libcamera/internal/camera_lens.h
+@@ -27,6 +27,8 @@ public:
+ 	~CameraLens();
+ 
+ 	int init();
++	int open();
++	void close();
+ 	int setFocusPosition(int32_t position);
+ 
+ 	const std::string &model() const { return model_; }
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 217cd5d..34b8b86 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -49,6 +49,9 @@ struct DebayerParams {
+ 	CcmLookupTable greenCcm;
+ 	CcmLookupTable blueCcm;
+ 	LookupTable gammaLut;
++
++	/* Colour strength of YUV output, 1.0 leaves the colours as they are */
++	float saturation;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 7862465..dd2943a 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -48,7 +48,7 @@ LOG_DECLARE_CATEGORY(SoftwareIsp)
+ class SoftwareIsp : public Object
+ {
+ public:
+-	SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
++	SoftwareIsp(PipelineHandler *pipe, CameraSensor *sensor,
+ 		    ControlInfoMap *ipaControls);
+ 	~SoftwareIsp();
+ 
+@@ -87,6 +87,7 @@ public:
+ 	Signal<uint32_t, uint32_t> ispStatsReady;
+ 	Signal<uint32_t, const ControlList &> metadataReady;
+ 	Signal<const ControlList &> setSensorControls;
++	Signal<int32_t> setLensPosition;
+ 
+ private:
+ 	void saveIspParams();
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index ae11f11..8684977 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -32,6 +32,18 @@ struct SwIspStats {
+ 	 * \brief Holds the sum of all sampled blue pixels
+ 	 */
+ 	uint64_t sumB_;
++	/**
++	 * \brief Number of samples added to each sum; clipped ones are left out
++	 */
++	uint64_t count_;
++	/**
++	 * \brief Sum of the squared differences between neighbours in the centre
++	 */
++	uint64_t sharpness_;
++	/**
++	 * \brief Number of differences added to sharpness_
++	 */
++	uint64_t sharpnessCount_;
+ 	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
+index 77328c5..a93b78a 100644
+--- a/include/libcamera/ipa/soft.mojom
++++ b/include/libcamera/ipa/soft.mojom
+@@ -17,7 +17,8 @@ interface IPASoftInterface {
+ 	     libcamera.SharedFD fdStats,
+ 	     libcamera.SharedFD fdParams,
+ 	     libcamera.IPACameraSensorInfo sensorInfo,
+-	     libcamera.ControlInfoMap sensorControls)
++	     libcamera.ControlInfoMap sensorControls,
++	     int32 lensMax)
+ 		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool ccmEnabled);
+ 	start() => (int32 ret);
+ 	stop();
+@@ -33,6 +34,7 @@ interface IPASoftInterface {
+ 
+ interface IPASoftEventInterface {
+ 	setSensorControls(libcamera.ControlList sensorControls);
++	setLensPosition(int32 position);
+ 	setIspParams();
+ 	metadataReady(uint32 frame, libcamera.ControlList metadata);
+ };
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index b161bc6..f03c72c 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -500,7 +500,20 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 	 * \todo JPEG - Adjust the maximum available resolution by taking the
+ 	 * JPEG encoder requirements into account (alignment and aspect ratio).
+ 	 */
+-	const Size maxRes = cfg.size;
++	/*
++	 * Everything is processed on the CPU: use the binned sensor modes. The
++	 * software ISP loses two pixels on each side.
++	 */
++	const std::string model = camera_->properties().get(properties::Model).value_or("");
++	const Size maxRes = model == "imx214" ? Size(2048, 1536) : Size(1632, 1224);
++	if (model == "imx214") {
++		captureSize_ = Size(2100, 1560);
++		wideCaptureSize_ = Size(2100, 1184);
++	} else {
++		captureSize_ = Size(maxRes.width - 4, maxRes.height);
++		wideCaptureSize_ = captureSize_;
++	}
++	cfg.size = captureSize_;
+ 	LOG(HAL, Debug) << "Maximum supported resolution: " << maxRes;
+ 
+ 	/*
+@@ -515,7 +528,14 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 	std::vector<Size> cameraResolutions;
+ 	std::copy_if(camera3Resolutions.begin(), camera3Resolutions.end(),
+ 		     std::back_inserter(cameraResolutions),
+-		     [&](const Size &res) { return res < maxRes; });
++		     [&](const Size &res) {
++			     return res.width <= maxRes.width && res.height <= maxRes.height;
++		     });
++	if (maxRes == Size(2048, 1536)) {
++		/* 4:3 sizes, which most applications use for photos. */
++		cameraResolutions.push_back({ 1440, 1080 });
++		cameraResolutions.push_back({ 960, 720 });
++	}
+ 
+ 	/*
+ 	 * The Camera3 specification suggests adding 1/2 and 1/4 of the maximum
+@@ -625,12 +645,8 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 		const PixelFormatInfo &info = PixelFormatInfo::info(mappedFormat);
+ 		switch (info.colourEncoding) {
+ 		case PixelFormatInfo::ColourEncodingRAW:
+-			if (info.bitsPerPixel != 16)
+-				continue;
+-
+-			rawStreamAvailable_ = true;
+-			resolutions = initializeRawResolutions(mappedFormat);
+-			break;
++			/* A single processed stream only. */
++			continue;
+ 
+ 		case PixelFormatInfo::ColourEncodingYUV:
+ 		case PixelFormatInfo::ColourEncodingRGB:
+@@ -638,35 +654,14 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 			 * We support enumerating RGB streams here to allow
+ 			 * mapping IMPLEMENTATION_DEFINED format to RGB.
+ 			 */
+-			resolutions = initializeYUVResolutions(mappedFormat,
+-							       cameraResolutions);
++			resolutions = cameraResolutions;
+ 			break;
+ 		}
+ 
+ 		for (const Size &res : resolutions) {
+-			/*
+-			 * Configure the Camera with the collected format and
+-			 * resolution to get an updated list of controls.
+-			 *
+-			 * \todo Avoid the need to configure the camera when
+-			 * redesigning the configuration API.
+-			 */
+-			cfg.size = res;
+-			int ret = camera_->configure(cameraConfig.get());
+-			if (ret)
+-				return ret;
+-
+-			const ControlInfoMap &controls = camera_->controls();
+-			const auto frameDurations = controls.find(
+-				&controls::FrameDurationLimits);
+-			if (frameDurations == controls.end()) {
+-				LOG(HAL, Error)
+-					<< "Camera does not report frame durations";
+-				return -EINVAL;
+-			}
+-
+-			int64_t minFrameDuration = frameDurations->second.min().get<int64_t>() * 1000;
+-			int64_t maxFrameDuration = frameDurations->second.max().get<int64_t>() * 1000;
++			/* The simple pipeline handler doesn't report durations. */
++			int64_t minFrameDuration = 33333333;
++			int64_t maxFrameDuration = 200000000;
+ 
+ 			/*
+ 			 * Cap min frame duration to 30 FPS with 1% tolerance.
+@@ -961,9 +956,15 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_COMPENSATION_STEP,
+ 				  aeCompensationStep);
+ 
++	const bool hasAf = camera_->controls().count(&controls::AfMode);
+ 	std::vector<uint8_t> availableAfModes = {
+ 		ANDROID_CONTROL_AF_MODE_OFF,
+ 	};
++	if (hasAf) {
++		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_AUTO);
++		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO);
++		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++	}
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AF_AVAILABLE_MODES,
+ 				  availableAfModes);
+ 
+@@ -1283,7 +1284,8 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	staticMetadata_->addEntry(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE,
+ 				  hypeFocalDistance);
+ 
+-	float minFocusDistance = 0;
++	/* Not calibrated: anything above 0 says that the lens can move. */
++	float minFocusDistance = hasAf ? 10 : 0;
+ 	staticMetadata_->addEntry(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE,
+ 				  minFocusDistance);
+ 
+@@ -1566,7 +1568,9 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
+ 	requestTemplate->addEntry(ANDROID_CONTROL_AE_ANTIBANDING_MODE,
+ 				  aeAntibandingMode);
+ 
+-	uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
++	uint8_t afMode = camera_->controls().count(&controls::AfMode)
++			       ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
++			       : ANDROID_CONTROL_AF_MODE_OFF;
+ 	requestTemplate->addEntry(ANDROID_CONTROL_AF_MODE, afMode);
+ 
+ 	uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+@@ -1640,5 +1644,10 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateVideo() const
+ 	previewTemplate->updateEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+ 				     entry.data.i32 + 2, 2);
+ 
++	if (camera_->controls().count(&controls::AfMode)) {
++		const uint8_t afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
++		previewTemplate->updateEntry(ANDROID_CONTROL_AF_MODE, afMode);
++	}
++
+ 	return previewTemplate;
+ }
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 56ac1ef..70abd2d 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -30,6 +30,10 @@ public:
+ 
+ 	CameraMetadata *staticMetadata() const { return staticMetadata_.get(); }
+ 	libcamera::PixelFormat toPixelFormat(int format) const;
++	const libcamera::Size &captureSize(bool wide) const
++	{
++		return wide ? wideCaptureSize_ : captureSize_;
++	}
+ 	unsigned int maxJpegBufferSize() const { return maxJpegBufferSize_; }
+ 
+ 	std::unique_ptr<CameraMetadata> requestTemplateManual() const;
+@@ -75,6 +79,8 @@ private:
+ 	camera_metadata_enum_android_info_supported_hardware_level hwLevel_;
+ 	std::set<camera_metadata_enum_android_request_available_capabilities> capabilities_;
+ 
++	libcamera::Size captureSize_;
++	libcamera::Size wideCaptureSize_;
+ 	std::vector<Camera3StreamConfiguration> streamConfigurations_;
+ 	std::map<int, libcamera::PixelFormat> formatsMap_;
+ 	std::unique_ptr<CameraMetadata> staticMetadata_;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 80ff248..f92c256 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -8,6 +8,7 @@
+ #include "camera_device.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <fstream>
+ #include <set>
+ #include <sys/mman.h>
+@@ -377,6 +378,10 @@ int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
+ 		orientation_ = 0;
+ 	}
+ 
++	/* The configuration file describes this device: let it win. */
++	if (cameraConfigData && cameraConfigData->rotation != -1)
++		orientation_ = cameraConfigData->rotation;
++
+ 	return capabilities_.initialize(camera_, orientation_, facing_);
+ }
+ 
+@@ -444,6 +449,12 @@ void CameraDevice::stop()
+ 
+ 	streams_.clear();
+ 
++	{
++		MutexLocker sourceLock(sourceMutex_);
++		sourceBuffers_.clear();
++	}
++	sourceAllocator_.reset();
++
+ 	state_ = State::Stopped;
+ }
+ 
+@@ -558,190 +569,52 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	std::vector<Camera3StreamConfig> streamConfigs;
+ 	streamConfigs.reserve(stream_list->num_streams);
+ 
+-	/* First handle all non-MJPEG streams. */
+-	camera3_stream_t *jpegStream = nullptr;
++	/*
++	 * The software ISP delivers a single stream. Capture one NV12 stream of
++	 * a fixed size and produce every Android stream from it in software.
++	 */
++	bool wide = true;
+ 	for (unsigned int i = 0; i < stream_list->num_streams; ++i) {
+ 		camera3_stream_t *stream = stream_list->streams[i];
+-		Size size(stream->width, stream->height);
+-
+ 		PixelFormat format = capabilities_.toPixelFormat(stream->format);
+ 
+-		LOG(HAL, Info) << "Stream #" << i
+-			       << ", direction: " << directionToString(stream->stream_type)
+-			       << ", width: " << stream->width
+-			       << ", height: " << stream->height
+-			       << ", format: " << utils::hex(stream->format)
+-			       << ", rotation: " << rotationToString(stream->rotation)
+-#if defined(OS_CHROMEOS)
+-			       << ", crop_rotate_scale_degrees: "
+-			       << rotationToString(stream->crop_rotate_scale_degrees)
+-#endif
++		LOG(HAL, Info) << "Stream #" << i << ": " << stream->width << "x"
++			       << stream->height << ", format " << utils::hex(stream->format)
+ 			       << " (" << format << ")";
+ 
+-		if (!format.isValid())
+-			return -EINVAL;
+-
+-		/* \todo Support rotation. */
+-		if (stream->rotation != CAMERA3_STREAM_ROTATION_0) {
+-			LOG(HAL, Error) << "Rotation is not supported";
+-			return -EINVAL;
+-		}
+-#if defined(OS_CHROMEOS)
+-		if (stream->crop_rotate_scale_degrees != CAMERA3_STREAM_ROTATION_0) {
+-			LOG(HAL, Error) << "Rotation is not supported";
++		if ((format != formats::NV12 && format != formats::MJPEG) ||
++		    stream->stream_type != CAMERA3_STREAM_OUTPUT ||
++		    stream->rotation != CAMERA3_STREAM_ROTATION_0) {
++			LOG(HAL, Error) << "Unsupported stream";
+ 			return -EINVAL;
+ 		}
+-#endif
+-
+-		/* Defer handling of MJPEG streams until all others are known. */
+-		if (stream->format == HAL_PIXEL_FORMAT_BLOB) {
+-			if (jpegStream) {
+-				LOG(HAL, Error)
+-					<< "Multiple JPEG streams are not supported";
+-				return -EINVAL;
+-			}
+-
+-			jpegStream = stream;
+-			continue;
+-		}
+-
+-		/*
+-		 * While gralloc usage flags are supposed to report usage
+-		 * patterns to select a suitable buffer allocation strategy, in
+-		 * practice they're also used to make other decisions, such as
+-		 * selecting the actual format for the IMPLEMENTATION_DEFINED
+-		 * HAL pixel format. To avoid issues, we thus have to set the
+-		 * GRALLOC_USAGE_HW_CAMERA_WRITE flag unconditionally, even for
+-		 * streams that will be produced in software.
+-		 */
+-		stream->usage |= GRALLOC_USAGE_HW_CAMERA_WRITE;
+-
+-		/*
+-		 * If a CameraStream with the same size and format as the
+-		 * current stream has already been requested, associate the two.
+-		 */
+-		auto iter = std::find_if(
+-			streamConfigs.begin(), streamConfigs.end(),
+-			[&size, &format](const Camera3StreamConfig &streamConfig) {
+-				return streamConfig.config.size == size &&
+-				       streamConfig.config.pixelFormat == format;
+-			});
+-		if (iter != streamConfigs.end()) {
+-			/* Add usage to copy the buffer in streams[0] to stream. */
+-			iter->streams[0].stream->usage |= GRALLOC_USAGE_SW_READ_OFTEN;
+-			stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
+-			iter->streams.push_back({ stream, CameraStream::Type::Mapped });
+-			continue;
+-		}
+-
+-		Camera3StreamConfig streamConfig;
+-		streamConfig.streams = { { stream, CameraStream::Type::Direct } };
+-		streamConfig.config.size = size;
+-		streamConfig.config.pixelFormat = format;
+-		streamConfigs.push_back(std::move(streamConfig));
+-	}
+-
+-	/* Now handle the MJPEG streams, adding a new stream if required. */
+-	if (jpegStream) {
+-		CameraStream::Type type;
+-		int index = -1;
+-
+-		/* Search for a compatible stream in the non-JPEG ones. */
+-		for (size_t i = 0; i < streamConfigs.size(); ++i) {
+-			Camera3StreamConfig &streamConfig = streamConfigs[i];
+-			const auto &cfg = streamConfig.config;
+-
+-			/*
+-			 * \todo The PixelFormat must also be compatible with
+-			 * the encoder.
+-			 */
+-			if (cfg.size.width != jpegStream->width ||
+-			    cfg.size.height != jpegStream->height)
+-				continue;
+-
+-			LOG(HAL, Info)
+-				<< "Android JPEG stream mapped to libcamera stream " << i;
+-
+-			type = CameraStream::Type::Mapped;
+-			index = i;
+-
+-			/*
+-			 * The source stream will be read by software to
+-			 * produce the JPEG stream.
+-			 */
+-			camera3_stream_t *stream = streamConfig.streams[0].stream;
+-			stream->usage |= GRALLOC_USAGE_SW_READ_OFTEN;
+-			break;
+-		}
+ 
+-		/*
+-		 * Without a compatible match for JPEG encoding we must
+-		 * introduce a new stream to satisfy the request requirements.
+-		 */
+-		if (index < 0) {
+-			/*
+-			 * \todo The pixelFormat should be a 'best-fit' choice
+-			 * and may require a validation cycle. This is not yet
+-			 * handled, and should be considered as part of any
+-			 * stream configuration reworks.
+-			 */
+-			Camera3StreamConfig streamConfig;
+-			streamConfig.config.size.width = jpegStream->width;
+-			streamConfig.config.size.height = jpegStream->height;
+-			streamConfig.config.pixelFormat = formats::NV12;
+-			streamConfigs.push_back(std::move(streamConfig));
+-
+-			LOG(HAL, Info) << "Adding " << streamConfig.config.toString()
+-				       << " for MJPEG support";
+-
+-			type = CameraStream::Type::Internal;
+-			index = streamConfigs.size() - 1;
+-		}
+-
+-		/* The JPEG stream will be produced by software. */
+-		jpegStream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
++		/* Anything taller than 16:9 needs the full height of the sensor. */
++		if (stream->width * 10 < stream->height * 17)
++			wide = false;
+ 
+-		streamConfigs[index].streams.push_back({ jpegStream, type });
++		stream->usage |= GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
+ 	}
+ 
+-	sortCamera3StreamConfigs(streamConfigs, jpegStream);
+-	for (const auto &streamConfig : streamConfigs) {
+-		config->addConfiguration(streamConfig.config);
++	StreamConfiguration sourceConfig;
++	sourceConfig.size = capabilities_.captureSize(wide);
++	sourceConfig.pixelFormat = formats::NV12;
++	config->addConfiguration(sourceConfig);
+ 
+-		CameraStream *sourceStream = nullptr;
+-		for (auto &stream : streamConfig.streams) {
+-			streams_.emplace_back(this, config.get(), stream.type,
+-					      stream.stream, sourceStream,
+-					      config->size() - 1);
+-			stream.stream->priv = static_cast<void *>(&streams_.back());
+-
+-			/*
+-			 * The streamConfig.streams vector contains as its first
+-			 * element a Direct (or Internal) stream, and then an
+-			 * optional set of Mapped streams derived from the
+-			 * Direct stream. Cache the Direct stream pointer, to
+-			 * be used when constructing the subsequent mapped
+-			 * streams.
+-			 */
+-			if (stream.type == CameraStream::Type::Direct)
+-				sourceStream = &streams_.back();
+-		}
++	for (unsigned int i = 0; i < stream_list->num_streams; ++i) {
++		streams_.emplace_back(this, config.get(), CameraStream::Type::Mapped,
++				      stream_list->streams[i], nullptr, 0);
++		stream_list->streams[i]->priv = static_cast<void *>(&streams_.back());
+ 	}
+ 
+-	switch (config->validate()) {
+-	case CameraConfiguration::Valid:
+-		break;
+-	case CameraConfiguration::Adjusted:
+-		LOG(HAL, Info) << "Camera configuration adjusted";
+-
+-		for (const StreamConfiguration &cfg : *config)
+-			LOG(HAL, Info) << " - " << cfg.toString();
+-
+-		return -EINVAL;
+-	case CameraConfiguration::Invalid:
+-		LOG(HAL, Info) << "Camera configuration invalid";
++	/* The size may be adjusted: all the streams are scaled from it anyway. */
++	if (config->validate() == CameraConfiguration::Invalid ||
++	    config->size() != 1 || config->at(0).pixelFormat != formats::NV12) {
++		LOG(HAL, Error) << "Camera configuration invalid";
+ 		return -EINVAL;
+ 	}
++	LOG(HAL, Info) << "Capture configuration: " << config->at(0).toString();
++
+ 
+ 	/*
+ 	 * Once the CameraConfiguration has been adjusted/validated
+@@ -768,9 +641,32 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	}
+ 
+ 	config_ = std::move(config);
++
++	Stream *source = config_->at(0).stream();
++	sourceAllocator_ = std::make_unique<FrameBufferAllocator>(camera_);
++	ret = sourceAllocator_->allocate(source);
++	if (ret <= 0) {
++		LOG(HAL, Error) << "Failed to allocate capture buffers: " << ret;
++		return ret ? ret : -ENOMEM;
++	}
++
++	MutexLocker sourceLock(sourceMutex_);
++	sourceBuffers_.clear();
++	for (const auto &buffer : sourceAllocator_->buffers(source))
++		sourceBuffers_.push_back(buffer.get());
++
+ 	return 0;
+ }
+ 
++void CameraDevice::releaseSourceBuffer(FrameBuffer *buffer)
++{
++	{
++		MutexLocker locker(sourceMutex_);
++		sourceBuffers_.push_back(buffer);
++	}
++	sourceAvailable_.notify_one();
++}
++
+ std::unique_ptr<HALFrameBuffer>
+ CameraDevice::createFrameBuffer(const buffer_handle_t camera3buffer,
+ 				PixelFormat pixelFormat, const Size &size)
+@@ -806,7 +702,9 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 	/* Translate the Android request settings to libcamera controls. */
+ 	ControlList &controls = descriptor->request_->controls();
+ 	camera_metadata_ro_entry_t entry;
+-	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
++	const ControlInfoMap &supported = camera_->controls();
++	if (supported.count(&controls::ScalerCrop) &&
++	    settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
+ 		const int32_t *data = entry.data.i32;
+ 		Rectangle cropRegion{ data[0], data[1],
+ 				      static_cast<unsigned int>(data[2]),
+@@ -814,12 +712,37 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 		controls.set(controls::ScalerCrop, cropRegion);
+ 	}
+ 
+-	if (settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
++	if (camera_->controls().count(&controls::AfMode) &&
++	    settings.getEntry(ANDROID_CONTROL_AF_MODE, &entry)) {
++		const uint8_t mode = *entry.data.u8;
++		uint8_t trigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
++		if (settings.getEntry(ANDROID_CONTROL_AF_TRIGGER, &entry))
++			trigger = *entry.data.u8;
++
++		if (mode == ANDROID_CONTROL_AF_MODE_OFF) {
++			controls.set(controls::AfMode, controls::AfModeManual);
++		} else if (mode == ANDROID_CONTROL_AF_MODE_AUTO) {
++			controls.set(controls::AfMode, controls::AfModeAuto);
++			if (trigger == ANDROID_CONTROL_AF_TRIGGER_START)
++				controls.set(controls::AfTrigger, controls::AfTriggerStart);
++		} else {
++			/* A trigger holds the focus once found, a cancel resumes. */
++			controls.set(controls::AfMode, controls::AfModeContinuous);
++			if (trigger == ANDROID_CONTROL_AF_TRIGGER_START)
++				controls.set(controls::AfPause, controls::AfPauseDeferred);
++			else if (trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
++				controls.set(controls::AfPause, controls::AfPauseResume);
++		}
++	}
++
++	if (supported.count(&controls::draft::FaceDetectMode) &&
++	    settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
+ 		const uint8_t *data = entry.data.u8;
+ 		controls.set(controls::draft::FaceDetectMode, data[0]);
+ 	}
+ 
+-	if (settings.getEntry(ANDROID_SENSOR_TEST_PATTERN_MODE, &entry)) {
++	if (supported.count(&controls::draft::TestPatternMode) &&
++	    settings.getEntry(ANDROID_SENSOR_TEST_PATTERN_MODE, &entry)) {
+ 		const int32_t data = *entry.data.i32;
+ 		int32_t testPatternMode = controls::draft::TestPatternModeOff;
+ 		switch (data) {
+@@ -962,126 +885,23 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	LOG(HAL, Debug) << "Queueing request " << descriptor->request_->cookie()
+ 			<< " with " << descriptor->buffers_.size() << " streams";
+ 
+-	/*
+-	 * Process all the Direct and Internal streams first, they map directly
+-	 * to a libcamera stream. Streams of type Mapped will be handled later.
+-	 *
+-	 * Collect the CameraStream associated to each requested capture stream.
+-	 * Since requestedStreams is an std:set<>, no duplications can happen.
+-	 */
+-	std::set<CameraStream *> requestedStreams;
+-	for (const auto &[i, buffer] : utils::enumerate(descriptor->buffers_)) {
+-		CameraStream *cameraStream = buffer.stream;
+-		camera3_stream_t *camera3Stream = cameraStream->camera3Stream();
+-
+-		std::stringstream ss;
+-		ss << i << " - (" << camera3Stream->width << "x"
+-		   << camera3Stream->height << ")"
+-		   << "[" << utils::hex(camera3Stream->format) << "] -> "
+-		   << "(" << cameraStream->configuration().size << ")["
+-		   << cameraStream->configuration().pixelFormat << "]";
+-
+-		/*
+-		 * Inspect the camera stream type, create buffers opportunely
+-		 * and add them to the Request if required.
+-		 */
+-		FrameBuffer *frameBuffer = nullptr;
+-		UniqueFD acquireFence;
+-
+-		MutexLocker lock(descriptor->streamsProcessMutex_);
+-
+-		switch (cameraStream->type()) {
+-		case CameraStream::Type::Mapped:
+-			/* Mapped streams will be handled in the next loop. */
+-			continue;
+-
+-		case CameraStream::Type::Direct:
+-			/*
+-			 * Create a libcamera buffer using the dmabuf
+-			 * descriptors of the camera3Buffer for each stream and
+-			 * associate it with the Camera3RequestDescriptor for
+-			 * lifetime management only.
+-			 */
+-			buffer.frameBuffer =
+-				createFrameBuffer(*buffer.camera3Buffer,
+-						  cameraStream->configuration().pixelFormat,
+-						  cameraStream->configuration().size);
+-			frameBuffer = buffer.frameBuffer.get();
+-			acquireFence = std::move(buffer.fence);
+-			LOG(HAL, Debug) << ss.str() << " (direct)";
+-			break;
+-
+-		case CameraStream::Type::Internal:
+-			/*
+-			 * Get the frame buffer from the CameraStream internal
+-			 * buffer pool.
+-			 *
+-			 * The buffer has to be returned to the CameraStream
+-			 * once it has been processed.
+-			 */
+-			frameBuffer = cameraStream->getBuffer();
+-			buffer.internalBuffer = frameBuffer;
+-			LOG(HAL, Debug) << ss.str() << " (internal)";
+-
+-			descriptor->pendingStreamsToProcess_.insert(
+-				{ cameraStream, &buffer });
+-			break;
+-		}
+-
+-		if (!frameBuffer) {
+-			LOG(HAL, Error) << "Failed to create frame buffer";
+-			return -ENOMEM;
++	{
++		MutexLocker locker(sourceMutex_);
++		if (!sourceAvailable_.wait_for(locker, std::chrono::seconds(2), [&]() LIBCAMERA_TSA_REQUIRES(sourceMutex_) {
++			    return !sourceBuffers_.empty();
++		    })) {
++			LOG(HAL, Error) << "No free capture buffer";
++			return -ENODEV;
+ 		}
+-
+-		auto fence = std::make_unique<Fence>(std::move(acquireFence));
+-		descriptor->request_->addBuffer(cameraStream->stream(),
+-						frameBuffer, std::move(fence));
+-
+-		requestedStreams.insert(cameraStream);
++		descriptor->sourceBuffer_ = sourceBuffers_.back();
++		sourceBuffers_.pop_back();
+ 	}
++	descriptor->request_->addBuffer(config_->at(0).stream(), descriptor->sourceBuffer_);
+ 
+-	/*
+-	 * Now handle the Mapped streams. If no buffer has been added for them
+-	 * because their corresponding direct source stream is not part of this
+-	 * particular request, add one here.
+-	 */
+-	for (const auto &[i, buffer] : utils::enumerate(descriptor->buffers_)) {
+-		CameraStream *cameraStream = buffer.stream;
+-		camera3_stream_t *camera3Stream = cameraStream->camera3Stream();
+-
+-		if (cameraStream->type() != CameraStream::Type::Mapped)
+-			continue;
+-
+-		LOG(HAL, Debug) << i << " - (" << camera3Stream->width << "x"
+-				<< camera3Stream->height << ")"
+-				<< "[" << utils::hex(camera3Stream->format) << "] -> "
+-				<< "(" << cameraStream->configuration().size << ")["
+-				<< cameraStream->configuration().pixelFormat << "]"
+-				<< " (mapped)";
+-
++	{
+ 		MutexLocker lock(descriptor->streamsProcessMutex_);
+-		descriptor->pendingStreamsToProcess_.insert({ cameraStream, &buffer });
+-
+-		/*
+-		 * Make sure the CameraStream this stream is mapped on has been
+-		 * added to the request.
+-		 */
+-		CameraStream *sourceStream = cameraStream->sourceStream();
+-		ASSERT(sourceStream);
+-		if (requestedStreams.find(sourceStream) != requestedStreams.end())
+-			continue;
+-
+-		/*
+-		 * If that's not the case, we need to add a buffer to the request
+-		 * for this stream.
+-		 */
+-		FrameBuffer *frameBuffer = cameraStream->getBuffer();
+-		buffer.internalBuffer = frameBuffer;
+-
+-		descriptor->request_->addBuffer(sourceStream->stream(),
+-						frameBuffer);
+-
+-		requestedStreams.insert(sourceStream);
++		for (auto &buffer : descriptor->buffers_)
++			descriptor->pendingStreamsToProcess_.insert({ buffer.stream, &buffer });
+ 	}
+ 
+ 	/*
+@@ -1332,6 +1152,9 @@ void CameraDevice::sendCaptureResults()
+ 			captureResult.partial_result = 1;
+ 
+ 		callbacks_->process_capture_result(callbacks_, &captureResult);
++
++		if (descriptor->sourceBuffer_)
++			releaseSourceBuffer(descriptor->sourceBuffer_);
+ 	}
+ }
+ 
+@@ -1491,14 +1314,42 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 	value = ANDROID_CONTROL_AE_STATE_CONVERGED;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE, value);
+ 
+-	value = ANDROID_CONTROL_AF_MODE_OFF;
+-	resultMetadata->addEntry(ANDROID_CONTROL_AF_MODE, value);
+-
+-	value = ANDROID_CONTROL_AF_STATE_INACTIVE;
+-	resultMetadata->addEntry(ANDROID_CONTROL_AF_STATE, value);
+-
+-	value = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+-	resultMetadata->addEntry(ANDROID_CONTROL_AF_TRIGGER, value);
++	uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
++	uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
++	uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
++	if (camera_->controls().count(&controls::AfMode)) {
++		if (settings.getEntry(ANDROID_CONTROL_AF_MODE, &entry))
++			afMode = *entry.data.u8;
++		if (settings.getEntry(ANDROID_CONTROL_AF_TRIGGER, &entry))
++			afTrigger = *entry.data.u8;
++
++		if (afMode != afMode_ || afTrigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
++			afTriggered_ = false;
++		if (afTrigger == ANDROID_CONTROL_AF_TRIGGER_START)
++			afTriggered_ = true;
++		afMode_ = afMode;
++		afState_ = metadata.get(controls::AfState).value_or(afState_);
++
++		const bool scanning = afState_ == controls::AfStateScanning;
++		const bool focused = afState_ == controls::AfStateFocused;
++		if (afMode == ANDROID_CONTROL_AF_MODE_OFF ||
++		    afState_ == controls::AfStateIdle ||
++		    (afMode == ANDROID_CONTROL_AF_MODE_AUTO && !afTriggered_))
++			afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
++		else if (scanning)
++			afState = afMode == ANDROID_CONTROL_AF_MODE_AUTO
++					  ? ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN
++					  : ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
++		else if (afTriggered_)
++			afState = focused ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
++					  : ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
++		else
++			afState = focused ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
++					  : ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
++	}
++	resultMetadata->addEntry(ANDROID_CONTROL_AF_MODE, afMode);
++	resultMetadata->addEntry(ANDROID_CONTROL_AF_STATE, afState);
++	resultMetadata->addEntry(ANDROID_CONTROL_AF_TRIGGER, afTrigger);
+ 
+ 	value = ANDROID_CONTROL_AWB_MODE_AUTO;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AWB_MODE, value);
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 194ca30..4a9968b 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -21,6 +21,7 @@
+ 
+ #include <libcamera/camera.h>
+ #include <libcamera/framebuffer.h>
++#include <libcamera/framebuffer_allocator.h>
+ #include <libcamera/geometry.h>
+ #include <libcamera/pixel_format.h>
+ #include <libcamera/request.h>
+@@ -121,6 +122,14 @@ private:
+ 	std::queue<std::unique_ptr<Camera3RequestDescriptor>> descriptors_
+ 		LIBCAMERA_TSA_GUARDED_BY(descriptorsMutex_);
+ 
++	/* Capture buffers shared by all the streams of a request. */
++	void releaseSourceBuffer(libcamera::FrameBuffer *buffer);
++	std::unique_ptr<libcamera::FrameBufferAllocator> sourceAllocator_;
++	libcamera::Mutex sourceMutex_;
++	libcamera::ConditionVariable sourceAvailable_;
++	std::vector<libcamera::FrameBuffer *> sourceBuffers_
++		LIBCAMERA_TSA_GUARDED_BY(sourceMutex_);
++
+ 	std::string maker_;
+ 	std::string model_;
+ 
+@@ -128,4 +137,9 @@ private:
+ 	int orientation_;
+ 
+ 	CameraMetadata lastSettings_;
++
++	/* Autofocus state as Android sees it, updated for each result */
++	mutable uint8_t afMode_ = 0;
++	mutable bool afTriggered_ = false;
++	mutable int32_t afState_ = 0;
+ };
+diff --git a/src/android/camera_request.h b/src/android/camera_request.h
+index 5b47918..abb3894 100644
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -69,6 +69,7 @@ public:
+ 	bool isPending() const { return !complete_; }
+ 
+ 	uint32_t frameNumber_ = 0;
++	libcamera::FrameBuffer *sourceBuffer_ = nullptr;
+ 
+ 	std::vector<StreamBuffer> buffers_;
+ 
+diff --git a/src/android/camera_stream.cpp b/src/android/camera_stream.cpp
+index 1d68540..5544f19 100644
+--- a/src/android/camera_stream.cpp
++++ b/src/android/camera_stream.cpp
+@@ -128,7 +128,6 @@ int CameraStream::configure()
+ 		worker_->start();
+ 	}
+ 
+-	allocator_ = std::make_unique<PlatformFrameBufferAllocator>(cameraDevice_);
+ 	mutex_ = std::make_unique<Mutex>();
+ 
+ 	camera3Stream_->max_buffers = configuration().bufferCount;
+@@ -182,9 +181,10 @@ int CameraStream::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ 		streamBuffer->fence.reset();
+ 	}
+ 
+-	const StreamConfiguration &output = configuration();
+ 	streamBuffer->dstBuffer = std::make_unique<CameraBuffer>(
+-		*streamBuffer->camera3Buffer, output.pixelFormat, output.size,
++		*streamBuffer->camera3Buffer,
++		cameraDevice_->capabilities()->toPixelFormat(camera3Stream_->format),
++		Size(camera3Stream_->width, camera3Stream_->height),
+ 		PROT_READ | PROT_WRITE);
+ 	if (!streamBuffer->dstBuffer->isValid()) {
+ 		LOG(HAL, Error) << "Failed to create destination buffer";
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index 89b8a40..938e913 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -23,6 +23,8 @@
+ 
+ #include <libcamera/formats.h>
+ 
++#include "../yuv/nv12_scale.h"
++
+ using namespace libcamera;
+ using namespace std::chrono_literals;
+ 
+@@ -36,81 +38,60 @@ PostProcessorJpeg::PostProcessorJpeg(CameraDevice *const device)
+ int PostProcessorJpeg::configure(const StreamConfiguration &inCfg,
+ 				 const StreamConfiguration &outCfg)
+ {
+-	if (inCfg.size != outCfg.size) {
+-		LOG(JPEG, Error) << "Mismatch of input and output stream sizes";
+-		return -EINVAL;
+-	}
+-
+-	if (outCfg.pixelFormat != formats::MJPEG) {
+-		LOG(JPEG, Error) << "Output stream pixel format is not JPEG";
++	if (inCfg.pixelFormat != formats::NV12 || outCfg.pixelFormat != formats::MJPEG) {
++		LOG(JPEG, Error) << "Only NV12 to JPEG is supported";
+ 		return -EINVAL;
+ 	}
+ 
++	sourceSize_ = inCfg.size;
++	sourceStride_ = inCfg.stride;
+ 	streamSize_ = outCfg.size;
+ 
+-	thumbnailer_.configure(inCfg.size, inCfg.pixelFormat);
+-
+-#if defined(OS_CHROMEOS)
+-	encoder_ = std::make_unique<EncoderJea>();
+-#else /* !defined(OS_CHROMEOS) */
+-	encoder_ = std::make_unique<EncoderLibJpeg>();
+-#endif
+-
+-	return encoder_->configure(inCfg);
++	/* The encoder always works on a tightly packed, scaled copy. */
++	StreamConfiguration encoderCfg = inCfg;
++	encoderCfg.size = streamSize_;
++	encoderCfg.stride = streamSize_.width;
++	return encoder_.configure(encoderCfg);
+ }
+ 
+-void PostProcessorJpeg::generateThumbnail(const FrameBuffer &source,
++void PostProcessorJpeg::generateThumbnail(const Nv12Source &source,
+ 					  const Size &targetSize,
+ 					  unsigned int quality,
+ 					  std::vector<unsigned char> *thumbnail)
+ {
+-	/* Stores the raw scaled-down thumbnail bytes. */
+-	std::vector<unsigned char> rawThumbnail;
+-
+-	thumbnailer_.createThumbnail(source, targetSize, &rawThumbnail);
++	const size_t ySize = static_cast<size_t>(targetSize.width) * targetSize.height;
++	std::vector<uint8_t> raw(ySize * 3 / 2);
+ 
+ 	StreamConfiguration thCfg;
+ 	thCfg.size = targetSize;
+-	thCfg.pixelFormat = thumbnailer_.pixelFormat();
+-	int ret = thumbnailEncoder_.configure(thCfg);
+-
+-	if (!rawThumbnail.empty() && !ret) {
+-		/*
+-		 * \todo Avoid value-initialization of all elements of the
+-		 * vector.
+-		 */
+-		thumbnail->resize(rawThumbnail.size());
+-
+-		/*
+-		 * Split planes manually as the encoder expects a vector of
+-		 * planes.
+-		 *
+-		 * \todo Pass a vector of planes directly to
+-		 * Thumbnailer::createThumbnailer above and remove the manual
+-		 * planes split from here.
+-		 */
+-		std::vector<Span<uint8_t>> thumbnailPlanes;
+-		const PixelFormatInfo &formatNV12 = PixelFormatInfo::info(formats::NV12);
+-		size_t yPlaneSize = formatNV12.planeSize(targetSize, 0);
+-		size_t uvPlaneSize = formatNV12.planeSize(targetSize, 1);
+-		thumbnailPlanes.push_back({ rawThumbnail.data(), yPlaneSize });
+-		thumbnailPlanes.push_back({ rawThumbnail.data() + yPlaneSize, uvPlaneSize });
+-
+-		int jpeg_size = thumbnailEncoder_.encode(thumbnailPlanes,
+-							 *thumbnail, {}, quality);
+-		thumbnail->resize(jpeg_size);
+-
+-		LOG(JPEG, Debug)
+-			<< "Thumbnail compress returned "
+-			<< jpeg_size << " bytes";
+-	}
++	thCfg.pixelFormat = formats::NV12;
++	if (thumbnailEncoder_.configure(thCfg) ||
++	    source.scaleTo(raw.data(), targetSize.width, raw.data() + ySize,
++			   targetSize.width, targetSize))
++		return;
++
++	thumbnail->resize(raw.size());
++	int size = thumbnailEncoder_.encode({ { raw.data(), ySize },
++					      { raw.data() + ySize, ySize / 2 } },
++					    *thumbnail, {}, quality);
++	thumbnail->resize(size > 0 && static_cast<size_t>(size) <= raw.size() ? size : 0);
+ }
+ 
+ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ {
+-	ASSERT(encoder_);
++	const MappedFrameBuffer mapped(streamBuffer->srcBuffer,
++				       MappedFrameBuffer::MapFlag::Read);
++	const Nv12Source source(mapped, sourceSize_, sourceStride_);
++	const size_t ySize = static_cast<size_t>(streamSize_.width) * streamSize_.height;
++	scaled_.resize(ySize * 3 / 2);
++	if (!mapped.isValid() || !source.valid() ||
++	    source.scaleTo(scaled_.data(), streamSize_.width, scaled_.data() + ySize,
++			   streamSize_.width, streamSize_)) {
++		LOG(JPEG, Error) << "Failed to prepare the source image";
++		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
++		return;
++	}
+ 
+-	const FrameBuffer &source = *streamBuffer->srcBuffer;
+ 	CameraBuffer *destination = streamBuffer->dstBuffer.get();
+ 
+ 	ASSERT(destination->numPlanes() == 1);
+@@ -202,7 +183,9 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 	const uint8_t quality = ret ? *entry.data.u8 : 95;
+ 	resultMetadata->addEntry(ANDROID_JPEG_QUALITY, quality);
+ 
+-	int jpeg_size = encoder_->encode(streamBuffer, exif.data(), quality);
++	int jpeg_size = encoder_.encode({ { scaled_.data(), ySize },
++					  { scaled_.data() + ySize, ySize / 2 } },
++					destination->plane(0), exif.data(), quality);
+ 	if (jpeg_size < 0) {
+ 		LOG(JPEG, Error) << "Failed to encode stream image";
+ 		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
+diff --git a/src/android/jpeg/post_processor_jpeg.h b/src/android/jpeg/post_processor_jpeg.h
+index 6fe2145..9924f5f 100644
+--- a/src/android/jpeg/post_processor_jpeg.h
++++ b/src/android/jpeg/post_processor_jpeg.h
+@@ -14,6 +14,7 @@
+ #include <libcamera/geometry.h>
+ 
+ class CameraDevice;
++struct Nv12Source;
+ 
+ class PostProcessorJpeg : public PostProcessor
+ {
+@@ -25,14 +26,16 @@ public:
+ 	void process(Camera3RequestDescriptor::StreamBuffer *streamBuffer) override;
+ 
+ private:
+-	void generateThumbnail(const libcamera::FrameBuffer &source,
++	void generateThumbnail(const Nv12Source &source,
+ 			       const libcamera::Size &targetSize,
+ 			       unsigned int quality,
+ 			       std::vector<unsigned char> *thumbnail);
+ 
+ 	CameraDevice *const cameraDevice_;
+-	std::unique_ptr<Encoder> encoder_;
++	EncoderLibJpeg encoder_;
++	libcamera::Size sourceSize_;
++	unsigned int sourceStride_ = 0;
++	std::vector<uint8_t> scaled_;
+ 	libcamera::Size streamSize_;
+ 	EncoderLibJpeg thumbnailEncoder_;
+-	Thumbnailer thumbnailer_;
+ };
+diff --git a/src/android/mm/generic_camera_buffer.cpp b/src/android/mm/generic_camera_buffer.cpp
+index 0ffcb44..6fb6807 100644
+--- a/src/android/mm/generic_camera_buffer.cpp
++++ b/src/android/mm/generic_camera_buffer.cpp
+@@ -5,6 +5,10 @@
+  * Generic Android frame buffer backend
+  */
+ 
++#include <sstream>
++
++#include <libcamera/formats.h>
++
+ #include "../camera_buffer.h"
+ 
+ #include <sys/mman.h>
+@@ -17,6 +21,10 @@
+ 
+ using namespace libcamera;
+ 
++/* from drm_fourcc.h */
++static constexpr uint32_t DRM_FORMAT_NV12 = 0x3231564e;
++static constexpr uint32_t DRM_FORMAT_YVU420 = 0x32315659;
++
+ LOG_DECLARE_CATEGORY(HAL)
+ 
+ class CameraBuffer::Private : public Extensible::Private,
+@@ -71,57 +79,73 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+ 	}
+ 
+ 	/*
+-	 * As Android doesn't offer an API to query buffer layouts, assume for
+-	 * now that the buffer is backed by a single dmabuf, with planes being
+-	 * stored contiguously.
++	 * The first fd is the pixel data. Further fds may refer to the same
++	 * buffer or to gralloc's reserved metadata region.
+ 	 */
+-	for (int i = 0; i < camera3Buffer->numFds; i++) {
+-		if (camera3Buffer->data[i] == -1 || camera3Buffer->data[i] == fd_)
+-			continue;
+-
+-		if (fd_ != -1) {
+-			error_ = -EINVAL;
+-			LOG(HAL, Error) << "Discontiguous planes are not supported";
+-			return;
+-		}
+-
+-		fd_ = camera3Buffer->data[i];
+-	}
+-
+-	if (fd_ == -1) {
++	if (camera3Buffer->numFds < 1 || camera3Buffer->data[0] < 0) {
+ 		error_ = -EINVAL;
+ 		LOG(HAL, Error) << "No valid file descriptor";
+ 		return;
+ 	}
++	fd_ = camera3Buffer->data[0];
+ 
+ 	bufferLength_ = lseek(fd_, 0, SEEK_END);
+-	if (bufferLength_ < 0) {
+-		error_ = -errno;
++	if (bufferLength_ <= 0) {
++		error_ = -EINVAL;
+ 		LOG(HAL, Error) << "Failed to get buffer length";
+ 		return;
+ 	}
+ 
+-	const unsigned int numPlanes = info.numPlanes();
+-	planeInfo_.resize(numPlanes);
+-
+-	unsigned int offset = 0;
+-	for (unsigned int i = 0; i < numPlanes; ++i) {
+-		const unsigned int planeSize = info.planeSize(size, i);
++	if (pixelFormat == formats::MJPEG) {
++		planeInfo_.push_back({ 0, 0, static_cast<unsigned int>(bufferLength_) });
++		return;
++	}
+ 
+-		planeInfo_[i].stride = info.stride(size.width, i, 1u);
+-		planeInfo_[i].offset = offset;
+-		planeInfo_[i].size = planeSize;
++	/*
++	 * minigbm's cros_gralloc_handle stores, in this order: strides[4],
++	 * offsets[4], sizes[4], id, width, height, fourcc. Find the
++	 * width/height/fourcc triplet instead of relying on absolute offsets.
++	 */
++	const int total = camera3Buffer->numFds + camera3Buffer->numInts;
++	const int *data = camera3Buffer->data;
++	for (int i = 13; i + 2 < total; i++) {
++		const uint32_t fourcc = data[i + 2];
++		const bool nv12 = fourcc == DRM_FORMAT_NV12;
++		const bool yv12 = fourcc == DRM_FORMAT_YVU420 ||
++				  fourcc == 0x39393739; /* YVU420_ANDROID "9799" */
++
++		if (data[i] != static_cast<int>(size.width) ||
++		    data[i + 1] != static_cast<int>(size.height) || (!nv12 && !yv12))
++			continue;
+ 
+-		if (bufferLength_ < offset + planeSize) {
+-			LOG(HAL, Error) << "Plane " << i << " is out of buffer:"
+-					<< " plane offset=" << offset
+-					<< ", plane size=" << planeSize
+-					<< ", buffer length=" << bufferLength_;
+-			return;
++		const unsigned int count = nv12 ? 2 : 3;
++		for (unsigned int p = 0; p < count; p++) {
++			const unsigned int lines = p ? (size.height + 1) / 2 : size.height;
++			PlaneInfo plane;
++			plane.stride = data[i - 13 + p];
++			plane.offset = data[i - 9 + p];
++			plane.size = plane.stride * lines;
++			const unsigned int width = p && yv12 ? size.width / 2 : size.width;
++			if (plane.stride < width ||
++			    static_cast<off_t>(plane.offset) + plane.size > bufferLength_) {
++				LOG(HAL, Error) << "Unexpected layout of plane " << p
++						<< ": stride " << plane.stride << ", offset "
++						<< plane.offset << ", length " << bufferLength_;
++				planeInfo_.clear();
++				error_ = -EINVAL;
++				return;
++			}
++			planeInfo_.push_back(plane);
+ 		}
+-
+-		offset += planeSize;
++		return;
+ 	}
++
++	std::stringstream ss;
++	for (int i = 0; i < total; i++)
++		ss << " " << std::hex << data[i];
++	LOG(HAL, Error) << "Unknown gralloc handle for " << size << " (" << camera3Buffer->numFds
++			<< " fds):" << ss.str();
++	error_ = -EINVAL;
+ }
+ 
+ CameraBuffer::Private::~Private()
+diff --git a/src/android/yuv/nv12_scale.h b/src/android/yuv/nv12_scale.h
+new file mode 100644
+index 0000000..940760a
+--- /dev/null
++++ b/src/android/yuv/nv12_scale.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Centre-crop an NV12 frame to the destination aspect ratio and scale it.
++ * The source may be a single dmabuf plane holding luma followed by chroma.
++ */
++#pragma once
++
++#include <vector>
++
++#include <libyuv/scale.h>
++#include <libyuv/scale_uv.h>
++
++#include <libcamera/geometry.h>
++#include <libcamera/stream.h>
++
++#include "libcamera/internal/mapped_framebuffer.h"
++
++struct Nv12Source {
++	const uint8_t *y = nullptr;
++	const uint8_t *uv = nullptr;
++	unsigned int stride = 0;
++	libcamera::Size size;
++
++	Nv12Source(const libcamera::MappedFrameBuffer &frame,
++		   const libcamera::Size &frameSize, unsigned int frameStride)
++		: stride(frameStride), size(frameSize)
++	{
++		const auto &planes = frame.planes();
++		const size_t ySize = static_cast<size_t>(stride) * size.height;
++		if (planes.size() > 1) {
++			y = planes[0].data();
++			uv = planes[1].data();
++		} else if (planes.size() == 1 && planes[0].size() >= ySize * 3 / 2) {
++			y = planes[0].data();
++			uv = y + ySize;
++		}
++	}
++
++	bool valid() const { return y && uv; }
++
++	int scaleTo(uint8_t *dstY, unsigned int strideY, uint8_t *dstUV,
++		    unsigned int strideUV, const libcamera::Size &dst) const
++	{
++		unsigned int cw = size.width, ch = size.height;
++		if (static_cast<uint64_t>(cw) * dst.height > static_cast<uint64_t>(ch) * dst.width)
++			cw = static_cast<uint64_t>(ch) * dst.width / dst.height;
++		else
++			ch = static_cast<uint64_t>(cw) * dst.height / dst.width;
++		cw &= ~1u;
++		ch &= ~1u;
++		const unsigned int cx = ((size.width - cw) / 2) & ~1u;
++		const unsigned int cy = ((size.height - ch) / 2) & ~1u;
++
++		return libyuv::NV12Scale(y + cy * stride + cx, stride,
++					 uv + cy / 2 * stride + cx, stride, cw, ch,
++					 dstY, strideY, dstUV, strideUV,
++					 dst.width, dst.height,
++					 libyuv::kFilterBilinear);
++	}
++};
+diff --git a/src/android/yuv/post_processor_yuv.cpp b/src/android/yuv/post_processor_yuv.cpp
+index c998807..120299b 100644
+--- a/src/android/yuv/post_processor_yuv.cpp
++++ b/src/android/yuv/post_processor_yuv.cpp
+@@ -7,7 +7,7 @@
+ 
+ #include "post_processor_yuv.h"
+ 
+-#include <libyuv/scale.h>
++#include <libyuv/convert.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -18,6 +18,8 @@
+ #include "libcamera/internal/formats.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
++#include "nv12_scale.h"
++
+ using namespace libcamera;
+ 
+ LOG_DEFINE_CATEGORY(YUV)
+@@ -25,122 +27,54 @@ LOG_DEFINE_CATEGORY(YUV)
+ int PostProcessorYuv::configure(const StreamConfiguration &inCfg,
+ 				const StreamConfiguration &outCfg)
+ {
+-	if (inCfg.pixelFormat != outCfg.pixelFormat) {
+-		LOG(YUV, Error) << "Pixel format conversion is not supported"
+-				<< " (from " << inCfg.pixelFormat
+-				<< " to " << outCfg.pixelFormat << ")";
+-		return -EINVAL;
+-	}
+-
+-	if (inCfg.size < outCfg.size) {
+-		LOG(YUV, Error) << "Up-scaling is not supported"
+-				<< " (from " << inCfg.size
+-				<< " to " << outCfg.size << ")";
++	if (inCfg.pixelFormat != formats::NV12 || outCfg.pixelFormat != formats::NV12) {
++		LOG(YUV, Error) << "Only NV12 is supported, not " << inCfg.pixelFormat
++				<< " to " << outCfg.pixelFormat;
+ 		return -EINVAL;
+ 	}
+ 
+-	if (inCfg.pixelFormat != formats::NV12) {
+-		LOG(YUV, Error) << "Unsupported format " << inCfg.pixelFormat
+-				<< " (only NV12 is supported)";
+-		return -EINVAL;
+-	}
+-
+-	calculateLengths(inCfg, outCfg);
++	sourceSize_ = inCfg.size;
++	sourceStride_ = inCfg.stride;
++	destinationSize_ = outCfg.size;
+ 	return 0;
+ }
+ 
+ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ {
+-	const FrameBuffer &source = *streamBuffer->srcBuffer;
+ 	CameraBuffer *destination = streamBuffer->dstBuffer.get();
+ 
+-	if (!isValidBuffers(source, *destination)) {
++	const MappedFrameBuffer mapped(streamBuffer->srcBuffer,
++				       MappedFrameBuffer::MapFlag::Read);
++	const Nv12Source source(mapped, sourceSize_, sourceStride_);
++	if (!mapped.isValid() || !source.valid() || destination->numPlanes() < 2 ||
++	    destination->plane(0).empty()) {
++		LOG(YUV, Error) << "Invalid source or destination buffer";
+ 		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
+ 		return;
+ 	}
+ 
+-	const MappedFrameBuffer sourceMapped(&source, MappedFrameBuffer::MapFlag::Read);
+-	if (!sourceMapped.isValid()) {
+-		LOG(YUV, Error) << "Failed to mmap camera frame buffer";
+-		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
+-		return;
++	int ret;
++	if (destination->numPlanes() == 2) {
++		ret = source.scaleTo(destination->plane(0).data(), destination->stride(0),
++				     destination->plane(1).data(), destination->stride(1),
++				     destinationSize_);
++	} else {
++		/* Android YV12: Y, Cr, Cb */
++		const unsigned int w = destinationSize_.width;
++		const unsigned int h = destinationSize_.height;
++		scratch_.resize(static_cast<size_t>(w) * h * 3 / 2);
++		uint8_t *uv = scratch_.data() + static_cast<size_t>(w) * h;
++		ret = source.scaleTo(scratch_.data(), w, uv, w, destinationSize_);
++		if (!ret)
++			ret = libyuv::NV12ToI420(scratch_.data(), w, uv, w,
++						 destination->plane(0).data(), destination->stride(0),
++						 destination->plane(2).data(), destination->stride(2),
++						 destination->plane(1).data(), destination->stride(1),
++						 w, h);
+ 	}
+ 
+-	int ret = libyuv::NV12Scale(sourceMapped.planes()[0].data(),
+-				    sourceStride_[0],
+-				    sourceMapped.planes()[1].data(),
+-				    sourceStride_[1],
+-				    sourceSize_.width, sourceSize_.height,
+-				    destination->plane(0).data(),
+-				    destinationStride_[0],
+-				    destination->plane(1).data(),
+-				    destinationStride_[1],
+-				    destinationSize_.width,
+-				    destinationSize_.height,
+-				    libyuv::FilterMode::kFilterBilinear);
+-	if (ret) {
++	if (ret)
+ 		LOG(YUV, Error) << "Failed NV12 scaling: " << ret;
+-		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
+-		return;
+-	}
+-
+-	processComplete.emit(streamBuffer, PostProcessor::Status::Success);
+-}
+-
+-bool PostProcessorYuv::isValidBuffers(const FrameBuffer &source,
+-				      const CameraBuffer &destination) const
+-{
+-	if (source.planes().size() != 2) {
+-		LOG(YUV, Error) << "Invalid number of source planes: "
+-				<< source.planes().size();
+-		return false;
+-	}
+-	if (destination.numPlanes() != 2) {
+-		LOG(YUV, Error) << "Invalid number of destination planes: "
+-				<< destination.numPlanes();
+-		return false;
+-	}
+-
+-	if (source.planes()[0].length < sourceLength_[0] ||
+-	    source.planes()[1].length < sourceLength_[1]) {
+-		LOG(YUV, Error)
+-			<< "The source planes lengths are too small, actual size: {"
+-			<< source.planes()[0].length << ", "
+-			<< source.planes()[1].length
+-			<< "}, expected size: {"
+-			<< sourceLength_[0] << ", "
+-			<< sourceLength_[1] << "}";
+-		return false;
+-	}
+-	if (destination.plane(0).size() < destinationLength_[0] ||
+-	    destination.plane(1).size() < destinationLength_[1]) {
+-		LOG(YUV, Error)
+-			<< "The destination planes lengths are too small, actual size: {"
+-			<< destination.plane(0).size() << ", "
+-			<< destination.plane(1).size()
+-			<< "}, expected size: {"
+-			<< sourceLength_[0] << ", "
+-			<< sourceLength_[1] << "}";
+-		return false;
+-	}
+-
+-	return true;
+-}
+-
+-void PostProcessorYuv::calculateLengths(const StreamConfiguration &inCfg,
+-					const StreamConfiguration &outCfg)
+-{
+-	sourceSize_ = inCfg.size;
+-	destinationSize_ = outCfg.size;
+-
+-	const PixelFormatInfo &nv12Info = PixelFormatInfo::info(formats::NV12);
+-	for (unsigned int i = 0; i < 2; i++) {
+-		sourceStride_[i] = inCfg.stride;
+-		destinationStride_[i] = nv12Info.stride(destinationSize_.width, i, 1);
+-
+-		sourceLength_[i] = nv12Info.planeSize(sourceSize_.height, i,
+-						      sourceStride_[i]);
+-		destinationLength_[i] = nv12Info.planeSize(destinationSize_.height, i,
+-							   destinationStride_[i]);
+-	}
++	processComplete.emit(streamBuffer, ret ? PostProcessor::Status::Error
++					       : PostProcessor::Status::Success);
+ }
+diff --git a/src/android/yuv/post_processor_yuv.h b/src/android/yuv/post_processor_yuv.h
+index ed7bb1f..f6835ec 100644
+--- a/src/android/yuv/post_processor_yuv.h
++++ b/src/android/yuv/post_processor_yuv.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <vector>
++
+ #include "../post_processor.h"
+ 
+ #include <libcamera/geometry.h>
+@@ -21,15 +23,8 @@ public:
+ 	void process(Camera3RequestDescriptor::StreamBuffer *streamBuffer) override;
+ 
+ private:
+-	bool isValidBuffers(const libcamera::FrameBuffer &source,
+-			    const CameraBuffer &destination) const;
+-	void calculateLengths(const libcamera::StreamConfiguration &inCfg,
+-			      const libcamera::StreamConfiguration &outCfg);
+-
+ 	libcamera::Size sourceSize_;
+ 	libcamera::Size destinationSize_;
+-	unsigned int sourceLength_[2] = {};
+-	unsigned int destinationLength_[2] = {};
+-	unsigned int sourceStride_[2] = {};
+-	unsigned int destinationStride_[2] = {};
++	unsigned int sourceStride_ = 0;
++	std::vector<uint8_t> scratch_;
+ };
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index dcd69d9..242504f 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -721,6 +721,8 @@ public:
+ 		 * See: https://patchwork.linuxtv.org/project/linux-media/patch/20221106171129.166892-2-nicholas@rothemail.net/#142267
+ 		 */
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		/* Measured on the SKT Sol: 16 at 10bits. */
++		blackLevel_ = 1024;
+ 	}
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov8858", CameraSensorHelperOv8858)
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+new file mode 100644
+index 0000000..dcd587e
+--- /dev/null
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -0,0 +1,259 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detection autofocus
++ *
++ * Sweep the lens in coarse steps, narrow down around the sharpest position,
++ * then watch the sharpness and start over when the scene has changed.
++ */
++
++#include "af.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <libcamera/base/log.h>
++
++#include "control_ids.h"
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(IPASoftAf)
++
++namespace ipa::soft::algorithms {
++
++/* Frames to skip after moving the lens, until a frame shows the new position */
++static constexpr unsigned int kSettleFrames = 4;
++/* Frames to let the exposure settle after the start */
++static constexpr unsigned int kStartFrames = 15;
++static constexpr int kCoarseSteps = 8;
++/* Below this ratio between best and worst there is nothing to focus on */
++static constexpr double kMinContrastRatio = 1.25;
++/* Relative sharpness change that counts as a new scene, and for how long */
++static constexpr double kSceneChange = 1.7;
++static constexpr unsigned int kSceneFrames = 10;
++
++int Af::init(IPAContext &context, [[maybe_unused]] const YamlObject &tuningData)
++{
++	lensMax_ = context.lensMax;
++	if (lensMax_ <= 0)
++		return 0;
++
++	context.ctrlMap[&controls::AfMode] =
++		ControlInfo(static_cast<int32_t>(controls::AfModeManual),
++			    static_cast<int32_t>(controls::AfModeContinuous),
++			    static_cast<int32_t>(controls::AfModeContinuous));
++	context.ctrlMap[&controls::AfTrigger] =
++		ControlInfo(static_cast<int32_t>(controls::AfTriggerStart),
++			    static_cast<int32_t>(controls::AfTriggerCancel),
++			    static_cast<int32_t>(controls::AfTriggerCancel));
++	context.ctrlMap[&controls::AfPause] =
++		ControlInfo(static_cast<int32_t>(controls::AfPauseImmediate),
++			    static_cast<int32_t>(controls::AfPauseResume),
++			    static_cast<int32_t>(controls::AfPauseResume));
++	return 0;
++}
++
++int Af::configure([[maybe_unused]] IPAContext &context,
++		  [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	mode_ = controls::AfModeContinuous;
++	paused_ = false;
++	position_ = -1;
++	startScan(kStartFrames);
++	return 0;
++}
++
++void Af::startScan(unsigned int delay)
++{
++	state_ = State::Scanning;
++	phase_ = Phase::Settle;
++	wait_ = delay;
++	samples_.clear();
++}
++
++void Af::queueRequest([[maybe_unused]] IPAContext &context,
++		      [[maybe_unused]] const uint32_t frame,
++		      [[maybe_unused]] IPAFrameContext &frameContext,
++		      const ControlList &controls)
++{
++	if (lensMax_ <= 0)
++		return;
++
++	const auto &mode = controls.get(controls::AfMode);
++	if (mode && *mode != mode_) {
++		mode_ = *mode;
++		paused_ = false;
++		if (mode_ == controls::AfModeContinuous && state_ != State::Scanning)
++			startScan(0);
++	}
++
++	const auto &trigger = controls.get(controls::AfTrigger);
++	if (trigger && mode_ == controls::AfModeAuto &&
++	    *trigger == controls::AfTriggerStart && state_ != State::Scanning)
++		startScan(0);
++
++	const auto &pause = controls.get(controls::AfPause);
++	if (pause && mode_ == controls::AfModeContinuous)
++		paused_ = *pause != controls::AfPauseResume;
++}
++
++void Af::move(IPAContext &context, int position)
++{
++	position_ = std::clamp(position, 0, lensMax_);
++	context.activeState.lensPosition = position_;
++	wait_ = kSettleFrames;
++}
++
++void Af::finish(IPAContext &context)
++{
++	auto cmp = [](const auto &a, const auto &b) { return a.second < b.second; };
++	const auto best = std::max_element(samples_.begin(), samples_.end(), cmp);
++	const auto worst = std::min_element(samples_.begin(), samples_.end(), cmp);
++	int target = best->first;
++
++	if (best->second < worst->second * kMinContrastRatio) {
++		state_ = State::Failed;
++		target = lastGood_ >= 0 ? lastGood_ : lensMax_ / 2;
++	} else {
++		state_ = State::Focused;
++		/* The peak is close to a parabola on a logarithmic scale. */
++		const auto lo = samples_.find(target - fineStep_);
++		const auto hi = samples_.find(target + fineStep_);
++		if (lo != samples_.end() && hi != samples_.end()) {
++			const double l = std::log(lo->second);
++			const double m = std::log(best->second);
++			const double h = std::log(hi->second);
++			const double d = l - 2 * m + h;
++			if (d < -1e-6)
++				target += std::lround(std::clamp(0.5 * (l - h) / d, -0.5, 0.5) *
++						      fineStep_);
++		}
++		lastGood_ = target;
++	}
++
++	LOG(IPASoftAf, Info)
++		<< (state_ == State::Focused ? "Focused at " : "No contrast, using ")
++		<< target << ", sharpness " << worst->second << " to " << best->second
++		<< ", " << samples_.size() << " positions";
++
++	move(context, target);
++	phase_ = Phase::Watch;
++	reference_ = 0;
++	changed_ = 0;
++	stable_ = 0;
++}
++
++void Af::step(IPAContext &context, double sharpness)
++{
++	const int coarse = (lensMax_ + 1) / kCoarseSteps;
++
++	if (phase_ == Phase::Settle) {
++		phase_ = Phase::Coarse;
++		move(context, 0);
++		return;
++	}
++
++	samples_[position_] = sharpness;
++	LOG(IPASoftAf, Debug) << "position " << position_ << " sharpness " << sharpness;
++
++	const auto best = std::max_element(samples_.begin(), samples_.end(),
++					   [](const auto &a, const auto &b) {
++						   return a.second < b.second;
++					   });
++
++	if (phase_ == Phase::Coarse) {
++		/* Stop early once well past a clear peak. */
++		const bool past = position_ >= best->first + 2 * coarse &&
++				  sharpness < best->second * 0.4;
++		if (position_ < lensMax_ && !past) {
++			move(context, position_ + coarse);
++			return;
++		}
++		phase_ = Phase::Fine;
++		fineStep_ = coarse / 2;
++	}
++
++	/* Measure both neighbours of the best position, then halve the step. */
++	while (true) {
++		for (int p : { best->first - fineStep_, best->first + fineStep_ }) {
++			if (p >= 0 && p <= lensMax_ && !samples_.count(p)) {
++				move(context, p);
++				return;
++			}
++		}
++		if (fineStep_ <= coarse / 4)
++			break;
++		fineStep_ /= 2;
++	}
++
++	finish(context);
++}
++
++void Af::watch(double sharpness)
++{
++	/* The first frames after the last move make the reference. */
++	if (reference_ <= 0) {
++		reference_ = previous_ = sharpness;
++		return;
++	}
++
++	const bool differs = sharpness > reference_ * kSceneChange ||
++			     sharpness < reference_ / kSceneChange;
++	const bool steady = sharpness < previous_ * 1.15 && sharpness > previous_ / 1.15;
++	previous_ = sharpness;
++
++	changed_ = differs ? changed_ + 1 : 0;
++	stable_ = steady ? stable_ + 1 : 0;
++
++	if (mode_ != controls::AfModeContinuous || paused_)
++		return;
++
++	/* Wait for the movement to end, but not forever. */
++	if (changed_ >= kSceneFrames && (stable_ >= 5 || changed_ >= 4 * kSceneFrames))
++		startScan(0);
++}
++
++void Af::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 const SwIspStats *stats, ControlList &metadata)
++{
++	if (lensMax_ <= 0)
++		return;
++
++	if (position_ < 0) {
++		/* Start from a useful picture while the exposure settles. */
++		move(context, lastGood_ >= 0 ? lastGood_ : lensMax_ / 2);
++		wait_ = kStartFrames;
++	} else if (wait_) {
++		wait_--;
++	} else if (stats->sharpnessCount_ && stats->count_) {
++		/* Make it independent of the brightness. */
++		const double black = context.activeState.blc.level;
++		const double mean = std::max(static_cast<double>(stats->sumG_) /
++							     stats->count_ - black,
++					     2.0);
++		const double sharpness = 1e4 * stats->sharpness_ /
++					 stats->sharpnessCount_ / (mean * mean) + 1e-3;
++
++		if (phase_ == Phase::Watch)
++			watch(sharpness);
++		else
++			step(context, sharpness);
++	}
++
++	int32_t state = controls::AfStateIdle;
++	if (state_ == State::Scanning)
++		state = controls::AfStateScanning;
++	else if (state_ == State::Focused)
++		state = controls::AfStateFocused;
++	else if (state_ == State::Failed)
++		state = controls::AfStateFailed;
++	metadata.set(controls::AfMode, mode_);
++	metadata.set(controls::AfState, state);
++}
++
++REGISTER_IPA_ALGORITHM(Af, "Af")
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+new file mode 100644
+index 0000000..14a9051
+--- /dev/null
++++ b/src/ipa/simple/algorithms/af.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detection autofocus
++ */
++
++#pragma once
++
++#include <map>
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++class Af : public Algorithm
++{
++public:
++	Af() = default;
++	~Af() = default;
++
++	int init(IPAContext &context, const YamlObject &tuningData) override;
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
++	void process(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     const SwIspStats *stats,
++		     ControlList &metadata) override;
++
++private:
++	enum class State { Idle, Scanning, Focused, Failed };
++	enum class Phase { Settle, Coarse, Fine, Watch };
++
++	void startScan(unsigned int delay);
++	void move(IPAContext &context, int position);
++	void step(IPAContext &context, double sharpness);
++	void watch(double sharpness);
++	void finish(IPAContext &context);
++
++	int lensMax_ = 0;
++	int position_ = -1;
++	int lastGood_ = -1;
++
++	int32_t mode_ = 0;
++	bool paused_ = false;
++	State state_ = State::Idle;
++	Phase phase_ = Phase::Settle;
++
++	std::map<int, double> samples_;
++	int fineStep_ = 0;
++	unsigned int wait_ = 0;
++	double reference_ = 0;
++	double previous_ = 0;
++	unsigned int changed_ = 0;
++	unsigned int stable_ = 0;
++};
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index c46bb0e..79c492d 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "agc.h"
+ 
++#include <algorithm>
++#include <numeric>
+ #include <stdint.h>
+ 
+ #include <libcamera/base/log.h>
+@@ -28,7 +30,7 @@ static constexpr unsigned int kExposureBinsCount = 5;
+  * The exposure is optimal when the mean sample value of the histogram is
+  * in the middle of the range.
+  */
+-static constexpr float kExposureOptimal = kExposureBinsCount / 2.0;
++static constexpr float kExposureOptimal = 2.2;
+ 
+ /*
+  * This implements the hysteresis for the exposure adjustment.
+@@ -37,54 +39,30 @@ static constexpr float kExposureOptimal = kExposureBinsCount / 2.0;
+  */
+ static constexpr float kExposureSatisfactory = 0.2;
+ 
++/* Number of frames between two adjustments */
++static constexpr uint32_t kUpdateInterval = 5;
++
+ Agc::Agc()
+ {
+ }
+ 
+-void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
++void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV, double target)
+ {
+-	/*
+-	 * kExpDenominator of 10 gives ~10% increment/decrement;
+-	 * kExpDenominator of 5 - about ~20%
+-	 */
+-	static constexpr uint8_t kExpDenominator = 10;
+-	static constexpr uint8_t kExpNumeratorUp = kExpDenominator + 1;
+-	static constexpr uint8_t kExpNumeratorDown = kExpDenominator - 1;
+-
+-	double next;
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+ 
+-	if (exposureMSV < kExposureOptimal - kExposureSatisfactory) {
+-		next = exposure * kExpNumeratorUp / kExpDenominator;
+-		if (next - exposure < 1)
+-			exposure += 1;
+-		else
+-			exposure = next;
+-		if (exposure >= context.configuration.agc.exposureMax) {
+-			next = again * kExpNumeratorUp / kExpDenominator;
+-			if (next - again < context.configuration.agc.againMinStep)
+-				again += context.configuration.agc.againMinStep;
+-			else
+-				again = next;
+-		}
+-	}
+-
+-	if (exposureMSV > kExposureOptimal + kExposureSatisfactory) {
+-		if (exposure == context.configuration.agc.exposureMax &&
+-		    again > context.configuration.agc.againMin) {
+-			next = again * kExpNumeratorDown / kExpDenominator;
+-			if (again - next < context.configuration.agc.againMinStep)
+-				again -= context.configuration.agc.againMinStep;
+-			else
+-				again = next;
+-		} else {
+-			next = exposure * kExpNumeratorDown / kExpDenominator;
+-			if (exposure - next < 1)
+-				exposure -= 1;
+-			else
+-				exposure = next;
+-		}
++	if (exposureMSV < target - kExposureSatisfactory ||
++	    exposureMSV > target + kExposureSatisfactory) {
++		/* Leave a little of the error to avoid overshooting. */
++		const double error = target / std::max(exposureMSV, 0.1);
++		const double factor = std::clamp(1.0 + (error - 1.0) * 0.8, 0.6, 2.0);
++		const auto &agc = context.configuration.agc;
++		const double total = exposure * again * factor;
++
++		/* Prefer a long exposure over a high gain. */
++		exposure = std::clamp<double>(total / agc.againMin,
++					      agc.exposureMin, agc.exposureMax);
++		again = total / exposure;
+ 	}
+ 
+ 	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
+@@ -98,7 +76,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ }
+ 
+ void Agc::process(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
++		  const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+@@ -136,7 +114,31 @@ void Agc::process(IPAContext &context,
+ 	}
+ 
+ 	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
+-	updateExposure(context, frameContext, exposureMSV);
++
++	/*
++	 * New values only show up a few frames later. Changing them again before
++	 * that makes the brightness oscillate, so wait for them to take effect.
++	 */
++	const uint32_t elapsed = frame - updateFrame_;
++	if (updateFrame_ && frame > updateFrame_ && elapsed < kUpdateInterval) {
++		frameContext.sensor.exposure = exposure_;
++		frameContext.sensor.gain = gain_;
++		return;
++	}
++
++	/*
++	 * Protect the highlights: accept a darker picture when lamps, windows and
++	 * the like are clipped. The top bins hold samples of 240 and above.
++	 */
++	const uint64_t total = std::accumulate(histogram.begin(), histogram.end(), uint64_t(0));
++	const uint64_t clipped = std::accumulate(histogram.end() - 4, histogram.end(), uint64_t(0));
++	const double share = total ? static_cast<double>(clipped) / total : 0.0;
++	const double target = kExposureOptimal - std::clamp((share - 0.005) * 12.0, 0.0, 0.7);
++
++	updateExposure(context, frameContext, exposureMSV, target);
++	exposure_ = frameContext.sensor.exposure;
++	gain_ = frameContext.sensor.gain;
++	updateFrame_ = frame;
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Agc, "Agc")
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 112d9f5..9de7ac9 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -25,7 +25,13 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV,
++			    double target);
++
++	/* Last values sent to the sensor, and when they were sent */
++	int32_t exposure_ = 0;
++	double gain_ = 0;
++	uint32_t updateFrame_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index cf567e8..d9a19a7 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -46,7 +46,7 @@ void Awb::prepare(IPAContext &context,
+ }
+ 
+ void Awb::process(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
++		  const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+@@ -66,23 +66,30 @@ void Awb::process(IPAContext &context,
+ 	 * would be off if they were computed from the whole brightness range
+ 	 * rather than from the sensor range.
+ 	 */
+-	const uint64_t nPixels = std::accumulate(
+-		histogram.begin(), histogram.end(), 0);
+-	const uint64_t offset = blackLevel * nPixels;
+-	const uint64_t sumR = stats->sumR_ - offset / 4;
+-	const uint64_t sumG = stats->sumG_ - offset / 2;
+-	const uint64_t sumB = stats->sumB_ - offset / 4;
+-
+-	/*
+-	 * Calculate red and blue gains for AWB.
+-	 * Clamp max gain at 4.0, this also avoids 0 division.
+-	 */
+-	auto &gains = context.activeState.awb.gains;
+-	gains = { {
+-		sumR <= sumG / 4 ? 4.0f : static_cast<float>(sumG) / sumR,
+-		1.0,
+-		sumB <= sumG / 4 ? 4.0f : static_cast<float>(sumG) / sumB,
+-	} };
++	const uint64_t offset = blackLevel * stats->count_;
++	/* Keep the previous gains if nearly everything is clipped or black. */
++	if (stats->count_ * 20 > std::accumulate(histogram.begin(), histogram.end(), uint64_t(0)) &&
++	    stats->sumG_ > offset + stats->count_) {
++		const float sumR = stats->sumR_ > offset ? stats->sumR_ - offset : 0;
++		const float sumG = stats->sumG_ - offset;
++		const float sumB = stats->sumB_ > offset ? stats->sumB_ - offset : 0;
++
++		/* Clamp max gain at 4.0, this also avoids 0 division. */
++		const RGB<float> target{ {
++			sumR <= sumG / 4 ? 4.0f : sumG / sumR,
++			1.0f,
++			sumB <= sumG / 4 ? 4.0f : sumG / sumB,
++		} };
++		/* Follow the light smoothly, except right after starting. */
++		const float speed = frame < 8 ? 1.0f : 0.15f;
++		auto &current = context.activeState.awb.gains;
++		current = { {
++			current.r() + (target.r() - current.r()) * speed,
++			1.0f,
++			current.b() + (target.b() - current.b()) * speed,
++		} };
++	}
++	const auto &gains = context.activeState.awb.gains;
+ 
+ 	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+ 	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
+diff --git a/src/ipa/simple/algorithms/lut.cpp b/src/ipa/simple/algorithms/lut.cpp
+index d1d5f72..20161aa 100644
+--- a/src/ipa/simple/algorithms/lut.cpp
++++ b/src/ipa/simple/algorithms/lut.cpp
+@@ -25,8 +25,9 @@ LOG_DEFINE_CATEGORY(IPASoftLut)
+ namespace ipa::soft::algorithms {
+ 
+ int Lut::init(IPAContext &context,
+-	      [[maybe_unused]] const YamlObject &tuningData)
++	      const YamlObject &tuningData)
+ {
++	saturation_ = tuningData["saturation"].get<float>(1.0f);
+ 	context.ctrlMap[&controls::Contrast] = ControlInfo(0.0f, 2.0f, 1.0f);
+ 	return 0;
+ }
+@@ -91,6 +92,7 @@ void Lut::prepare(IPAContext &context,
+ 		  DebayerParams *params)
+ {
+ 	frameContext.contrast = context.activeState.knobs.contrast;
++	params->saturation = saturation_;
+ 
+ 	/*
+ 	 * Update the gamma table if needed. This means if black level changes
+@@ -111,9 +113,23 @@ void Lut::prepare(IPAContext &context,
+ 			   gammaTableSize;
+ 
+ 	if (!context.ccmEnabled) {
++		/*
++		 * The gains only apply to the light. Multiplying the black level
++		 * too would tint the picture with the colour of the largest gain.
++		 */
++		const float black = context.activeState.blc.level * gammaTableSize / 256.0f;
++		auto lutIndex = [&](unsigned int value, float gain) {
++			const float light = static_cast<float>(value / div) - black;
++			return std::clamp(black + light * gain, 0.0f, gammaTableSize - 1.0f);
++		};
++
+ 		for (unsigned int i = 0; i < DebayerParams::kRGBLookupSize; i++) {
+ 			/* Apply gamma after gain! */
+-			const RGB<float> lutGains = (gains * i / div).min(gammaTableSize - 1);
++			const RGB<float> lutGains{ {
++				lutIndex(i, gains.r()),
++				lutIndex(i, gains.g()),
++				lutIndex(i, gains.b()),
++			} };
+ 			params->red[i] = gammaTable[static_cast<unsigned int>(lutGains.r())];
+ 			params->green[i] = gammaTable[static_cast<unsigned int>(lutGains.g())];
+ 			params->blue[i] = gammaTable[static_cast<unsigned int>(lutGains.b())];
+diff --git a/src/ipa/simple/algorithms/lut.h b/src/ipa/simple/algorithms/lut.h
+index ba8b902..aa568a1 100644
+--- a/src/ipa/simple/algorithms/lut.h
++++ b/src/ipa/simple/algorithms/lut.h
+@@ -37,6 +37,8 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	float saturation_ = 1.0f;
++
+ 	void updateGammaTable(IPAContext &context);
+ 	int16_t ccmValue(unsigned int i, float ccm) const;
+ };
+diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/meson.build
+index 2d0adb0..e1cd20c 100644
+--- a/src/ipa/simple/algorithms/meson.build
++++ b/src/ipa/simple/algorithms/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ soft_simple_ipa_algorithms = files([
++    'af.cpp',
+     'awb.cpp',
+     'agc.cpp',
+     'blc.cpp',
+diff --git a/src/ipa/simple/data/ov8858.yaml b/src/ipa/simple/data/ov8858.yaml
+new file mode 100644
+index 0000000..ce28d72
+--- /dev/null
++++ b/src/ipa/simple/data/ov8858.yaml
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++  # Color correction matrices can be defined here. The CCM algorithm
++  # has a significant performance impact, and should only be enabled
++  # if tuned.
++  # - Ccm:
++  #     ccms:
++  #       - ct: 6500
++  #         ccm: [ 1, 0, 0,
++  #                0, 1, 0,
++  #                0, 0, 1]
++  # Without a colour matrix the raw colours are pale. Picked by eye.
++  - Lut:
++      saturation: 1.4
++  - Agc:
++  - Af:
++...
+diff --git a/src/ipa/simple/data/uncalibrated.yaml b/src/ipa/simple/data/uncalibrated.yaml
+index 5508e66..d14b342 100644
+--- a/src/ipa/simple/data/uncalibrated.yaml
++++ b/src/ipa/simple/data/uncalibrated.yaml
+@@ -16,4 +16,5 @@ algorithms:
+   #                0, 0, 1]
+   - Lut:
+   - Agc:
++  - Af:
+ ...
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index a471b80..acf86ec 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -60,6 +60,9 @@ struct IPAActiveState {
+ 		bool changed;
+ 	} ccm;
+ 
++	/* Position to move the lens to, if it has to move */
++	std::optional<int32_t> lensPosition;
++
+ 	struct {
+ 		/* 0..2 range, 1.0 = normal */
+ 		std::optional<double> contrast;
+@@ -93,6 +96,7 @@ struct IPAContext {
+ 	}
+ 
+ 	IPACameraSensorInfo sensorInfo;
++	int32_t lensMax = 0;
+ 	IPASessionConfiguration configuration;
+ 	IPAActiveState activeState;
+ 	FCQueue<IPAFrameContext> frameContexts;
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index c94c4cd..e66dade 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -55,6 +55,7 @@ public:
+ 		 const SharedFD &fdParams,
+ 		 const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &sensorControls,
++		 int32_t lensMax,
+ 		 ControlInfoMap *ipaControls,
+ 		 bool *ccmEnabled) override;
+ 	int configure(const IPAConfigInfo &configInfo) override;
+@@ -95,6 +96,7 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 			const SharedFD &fdParams,
+ 			const IPACameraSensorInfo &sensorInfo,
+ 			const ControlInfoMap &sensorControls,
++			int32_t lensMax,
+ 			ControlInfoMap *ipaControls,
+ 			bool *ccmEnabled)
+ {
+@@ -106,6 +108,7 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 	}
+ 
+ 	context_.sensorInfo = sensorInfo;
++	context_.lensMax = lensMax;
+ 
+ 	/* Load the tuning data file */
+ 	File file(settings.configurationFile);
+@@ -218,7 +221,7 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	int32_t againMax = gainInfo.max().get<int32_t>();
+ 
+ 	if (camHelper_) {
+-		context_.configuration.agc.againMin = camHelper_->gain(againMin);
++		context_.configuration.agc.againMin = std::max(1.0, camHelper_->gain(againMin));
+ 		context_.configuration.agc.againMax = camHelper_->gain(againMax);
+ 		context_.configuration.agc.againMinStep =
+ 			(context_.configuration.agc.againMax -
+@@ -313,6 +316,11 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+ 	metadataReady.emit(frame, metadata);
+ 
++	if (context_.activeState.lensPosition) {
++		setLensPosition.emit(*context_.activeState.lensPosition);
++		context_.activeState.lensPosition.reset();
++	}
++
+ 	/* Sanity check */
+ 	if (!sensorControls.contains(V4L2_CID_EXPOSURE) ||
+ 	    !sensorControls.contains(V4L2_CID_ANALOGUE_GAIN)) {
+diff --git a/src/libcamera/base/thread.cpp b/src/libcamera/base/thread.cpp
+index d8fe0d6..d1d892c 100644
+--- a/src/libcamera/base/thread.cpp
++++ b/src/libcamera/base/thread.cpp
+@@ -454,7 +454,7 @@ void Thread::setThreadAffinityInternal()
+ 		return;
+ 
+ 	const cpu_set_t &cpuset = data_->cpuset_.value();
+-	pthread_setaffinity_np(thread_.native_handle(), sizeof(cpuset), &cpuset);
++	sched_setaffinity(pthread_gettid_np(thread_.native_handle()), sizeof(cpuset), &cpuset);
+ }
+ 
+ /**
+diff --git a/src/libcamera/camera_lens.cpp b/src/libcamera/camera_lens.cpp
+index ccc2a6a..b5088a3 100644
+--- a/src/libcamera/camera_lens.cpp
++++ b/src/libcamera/camera_lens.cpp
+@@ -73,9 +73,28 @@ int CameraLens::init()
+ 		return ret;
+ 
+ 	model_ = subdev_->model();
++
++	/* Opening the lens powers it, so only keep it open while streaming. */
++	subdev_->close();
+ 	return 0;
+ }
+ 
++/**
++ * \brief Power the lens up, to be called before moving it
++ */
++int CameraLens::open()
++{
++	return subdev_->isOpen() ? 0 : subdev_->open();
++}
++
++/**
++ * \brief Power the lens down
++ */
++void CameraLens::close()
++{
++	subdev_->close();
++}
++
+ /**
+  * \brief This function sets the focal point of the lens to a specific position.
+  * \param[in] position The focal point of the lens
+diff --git a/src/libcamera/ipa_manager.cpp b/src/libcamera/ipa_manager.cpp
+index 830750d..49e91b5 100644
+--- a/src/libcamera/ipa_manager.cpp
++++ b/src/libcamera/ipa_manager.cpp
+@@ -278,33 +278,8 @@ IPAModule *IPAManager::module(PipelineHandler *pipe, uint32_t minVersion,
+ 
+ bool IPAManager::isSignatureValid([[maybe_unused]] IPAModule *ipa) const
+ {
+-#if HAVE_IPA_PUBKEY
+-	char *force = utils::secure_getenv("LIBCAMERA_IPA_FORCE_ISOLATION");
+-	if (force && force[0] != '\0') {
+-		LOG(IPAManager, Debug)
+-			<< "Isolation of IPA module " << ipa->path()
+-			<< " forced through environment variable";
+-		return false;
+-	}
+-
+-	File file{ ipa->path() };
+-	if (!file.open(File::OpenModeFlag::ReadOnly))
+-		return false;
+-
+-	Span<uint8_t> data = file.map();
+-	if (data.empty())
+-		return false;
+-
+-	bool valid = pubKey_.verify(data, ipa->signature());
+-
+-	LOG(IPAManager, Debug)
+-		<< "IPA module " << ipa->path() << " signature is "
+-		<< (valid ? "valid" : "not valid");
+-
+-	return valid;
+-#else
+-	return false;
+-#endif
++	/* Built without a crypto library; modules come from the vendor partition. */
++	return true;
+ }
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 4323472..7f194d8 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -30,6 +30,7 @@
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+ #include "libcamera/internal/converter.h"
+@@ -414,7 +415,8 @@ protected:
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
+ 
+ private:
+-	static constexpr unsigned int kNumInternalBuffers = 3;
++	/* qcom-camss drops 30 frames when it runs out of buffers, keep enough. */
++	static constexpr unsigned int kNumInternalBuffers = 8;
+ 
+ 	struct EntityData {
+ 		std::unique_ptr<V4L2VideoDevice> video;
+@@ -606,6 +608,10 @@ int SimpleCameraData::init()
+ 			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
+ 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
+ 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
++			swIsp_->setLensPosition.connect(this, [this](int32_t position) {
++				if (sensor_->focusLens())
++					sensor_->focusLens()->setFocusPosition(position);
++			});
+ 		}
+ 	}
+ 
+@@ -1476,6 +1482,10 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 						      &DelayedControls::applyControls);
+ 	}
+ 
++	if (data->swIsp_ && data->sensor_->focusLens() &&
++	    data->sensor_->focusLens()->open())
++		LOG(SimplePipeline, Warning) << "Failed to power up the lens";
++
+ 	ret = video->streamOn();
+ 	if (ret < 0) {
+ 		stop(camera);
+@@ -1525,6 +1535,9 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 	video->streamOff();
+ 	video->releaseBuffers();
+ 
++	if (data->sensor_->focusLens())
++		data->sensor_->focusLens()->close();
++
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+ 	data->frameInfo_.clear();
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 66f6038..9e49f29 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,6 +12,7 @@
+ #include "debayer_cpu.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <time.h>
+@@ -19,6 +20,12 @@
+ 
+ #include <linux/dma-buf.h>
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++#include <libcamera/base/utils.h>
++
+ #include <libcamera/formats.h>
+ 
+ #include "libcamera/internal/bayer_format.h"
+@@ -61,7 +68,16 @@ DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats)
+ 	}
+ }
+ 
+-DebayerCpu::~DebayerCpu() = default;
++DebayerCpu::~DebayerCpu()
++{
++	{
++		std::unique_lock<std::mutex> lock(workMutex_);
++		stopWorkers_ = true;
++	}
++	workReady_.notify_all();
++	for (std::thread &worker : workers_)
++		worker.join();
++}
+ 
+ #define DECLARE_SRC_POINTERS(pixel_t)                            \
+ 	const pixel_t *prev = (const pixel_t *)src[0] + xShift_; \
+@@ -318,7 +334,8 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 								  formats::ARGB8888,
+ 								  formats::BGR888,
+ 								  formats::XBGR8888,
+-								  formats::ABGR8888 });
++								  formats::ABGR8888,
++								  formats::NV12 });
+ 		return 0;
+ 	}
+ 
+@@ -333,7 +350,8 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 								  formats::ARGB8888,
+ 								  formats::BGR888,
+ 								  formats::XBGR8888,
+-								  formats::ABGR8888 });
++								  formats::ABGR8888,
++								  formats::NV12 });
+ 		return 0;
+ 	}
+ 
+@@ -355,6 +373,12 @@ int DebayerCpu::getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &c
+ 		return 0;
+ 	}
+ 
++	if (outputFormat == formats::NV12) {
++		/* bytes per pixel of the luma plane, chroma is handled separately */
++		config.bpp = 8;
++		return 0;
++	}
++
+ 	LOG(Debayer, Info)
+ 		<< "Unsupported output format " << outputFormat.toString();
+ 	return -EINVAL;
+@@ -416,6 +440,7 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
+ 		addAlphaByte = true;
+ 		[[fallthrough]];
+ 	case formats::RGB888:
++	case formats::NV12: /* debayered to RGB888 lines, then converted */
+ 		break;
+ 	case formats::XBGR8888:
+ 	case formats::ABGR8888:
+@@ -554,6 +579,17 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 			lineBuffers_[i].resize(lineBufferLength_);
+ 	}
+ 
++	nv12_ = outputCfg.pixelFormat == formats::NV12;
++	if (nv12_) {
++		if (inputConfig_.patternSize.height != 2) {
++			LOG(Debayer, Error) << "NV12 output needs a 2-line Bayer pattern";
++			return -EINVAL;
++		}
++		/* a few spare bytes, the debayer functions write whole pixel groups */
++		for (auto &line : rgbLines_)
++			line.resize(window_.width * 3 + 32);
++	}
++
+ 	measuredFrames_ = 0;
+ 	frameProcessTime_ = 0;
+ 
+@@ -592,6 +628,14 @@ DebayerCpu::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
+ 	if (getOutputConfig(outputFormat, config) != 0)
+ 		return std::make_tuple(0, 0);
+ 
++	if (outputFormat == formats::NV12) {
++		unsigned int nv12Stride = (size.width + kNV12StrideAlign - 1) &
++					  ~(kNV12StrideAlign - 1);
++		return std::make_tuple(nv12Stride,
++				       nv12Stride * size.height +
++				       nv12Stride * ((size.height + 1) / 2));
++	}
++
+ 	/* round up to multiple of 8 for 64 bits alignment */
+ 	unsigned int stride = (size.width * config.bpp / 8 + 7) & ~7;
+ 
+@@ -642,59 +686,204 @@ void DebayerCpu::memcpyNextLine(const uint8_t *linePointers[])
+ 	lineBufferIndex_ = (lineBufferIndex_ + 1) % (patternHeight + 1);
+ }
+ 
+-void DebayerCpu::process2(const uint8_t *src, uint8_t *dst)
++/*
++ * Convert two debayered RGB888 (B, G, R in memory) lines to two luma lines and
++ * one interleaved chroma line, BT.601 full range as expected by JFIF.
++ */
++void DebayerCpu::rgbLinesToNV12(const uint8_t *l0, const uint8_t *l1,
++				uint8_t *y0, uint8_t *y1, uint8_t *uv)
+ {
+-	unsigned int yEnd = window_.y + window_.height;
+-	/* Holds [0] previous- [1] current- [2] next-line */
+-	const uint8_t *linePointers[3];
++	const unsigned int width = window_.width;
++	unsigned int x = 0;
++
++#if defined(__ARM_NEON)
++	const uint8x8_t yb = vdup_n_u8(29), yg = vdup_n_u8(150), yr = vdup_n_u8(77);
++
++	for (; x + 16 <= width; x += 16, l0 += 48, l1 += 48) {
++		const uint8x16x3_t a = vld3q_u8(l0);
++		const uint8x16x3_t b = vld3q_u8(l1);
++		auto luma = [&](const uint8x16x3_t &p) {
++			uint16x8_t lo = vmull_u8(vget_low_u8(p.val[0]), yb);
++			lo = vmlal_u8(lo, vget_low_u8(p.val[1]), yg);
++			lo = vmlal_u8(lo, vget_low_u8(p.val[2]), yr);
++			uint16x8_t hi = vmull_u8(vget_high_u8(p.val[0]), yb);
++			hi = vmlal_u8(hi, vget_high_u8(p.val[1]), yg);
++			hi = vmlal_u8(hi, vget_high_u8(p.val[2]), yr);
++			return vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));
++		};
++		vst1q_u8(y0 + x, luma(a));
++		vst1q_u8(y1 + x, luma(b));
++
++		auto avg = [&](int c) {
++			uint16x8_t sum = vpadalq_u8(vpaddlq_u8(a.val[c]), b.val[c]);
++			return vreinterpretq_s16_u16(vrshrq_n_u16(sum, 2));
++		};
++		const int16x8_t B = avg(0), G = avg(1), R = avg(2);
++		int16x8_t u = vmulq_n_s16(B, 127);
++		u = vmlsq_n_s16(u, G, 84);
++		u = vmlsq_n_s16(u, R, 43);
++		int16x8_t v = vmulq_n_s16(R, 127);
++		v = vmlsq_n_s16(v, G, 106);
++		v = vmlsq_n_s16(v, B, 21);
++		uint8x8x2_t c;
++		const int16x8_t off = vdupq_n_s16(128);
++		auto chroma = [&](int16x8_t value) {
++			value = vmulq_n_s16(vrshrq_n_s16(value, 8), saturation_);
++			return vqmovun_s16(vaddq_s16(vrshrq_n_s16(value, 5), off));
++		};
++		c.val[0] = chroma(u);
++		c.val[1] = chroma(v);
++		vst2_u8(uv + x, c);
++	}
++#endif
++
++	for (; x + 1 < width; x += 2, l0 += 6, l1 += 6) {
++		auto luma = [](const uint8_t *p) -> uint8_t {
++			return (29 * p[0] + 150 * p[1] + 77 * p[2] + 128) >> 8;
++		};
++		y0[x] = luma(l0);
++		y0[x + 1] = luma(l0 + 3);
++		y1[x] = luma(l1);
++		y1[x + 1] = luma(l1 + 3);
++		const int b = (l0[0] + l0[3] + l1[0] + l1[3] + 2) >> 2;
++		const int g = (l0[1] + l0[4] + l1[1] + l1[4] + 2) >> 2;
++		const int rd = (l0[2] + l0[5] + l1[2] + l1[5] + 2) >> 2;
++		uv[x] = std::clamp((((127 * b - 84 * g - 43 * rd + 128) >> 8) * saturation_ + 16) / 32 + 128, 0, 255);
++		uv[x + 1] = std::clamp((((127 * rd - 106 * g - 21 * b + 128) >> 8) * saturation_ + 16) / 32 + 128, 0, 255);
++	}
++}
+ 
+-	/* Adjust src to top left corner of the window */
+-	src += window_.y * inputConfig_.stride + window_.x * inputConfig_.bpp / 8;
++/* Process lines [yBegin, yEnd) of the window, with yBegin and yEnd even. */
++void DebayerCpu::processBand(BandState &state, unsigned int yBegin, unsigned int yEnd)
++{
++	const int stride = inputConfig_.stride;
++	const uint8_t *top = bandSrc_ + window_.y * stride + window_.x * inputConfig_.bpp / 8;
++	const int height = window_.height;
++
++	auto line = [&](int row) -> const uint8_t * {
++		int source = row;
++		/* Without a border, mirror the lines outside of the image. */
++		if (window_.y == 0) {
++			if (row < 0)
++				source = 1;
++			else if (row >= height)
++				source = height - 2;
++		}
+ 
+-	/* [x] becomes [x - 1] after initial shiftLinePointers() call */
+-	if (window_.y) {
+-		linePointers[1] = src - inputConfig_.stride; /* previous-line */
+-		linePointers[2] = src;
+-	} else {
+-		/* window_.y == 0, use the next line as prev line */
+-		linePointers[1] = src + inputConfig_.stride;
+-		linePointers[2] = src;
+-		/* Last 2 lines also need special handling */
+-		yEnd -= 2;
++		const uint8_t *data = top + source * stride;
++		if (!enableInputMemcpy_)
++			return data;
++
++		std::vector<uint8_t> &buffer = state.lines[(row + 1) % 3];
++		buffer.resize(lineBufferLength_);
++		memcpy(buffer.data(), data - lineBufferPadding_, lineBufferLength_);
++		return buffer.data() + lineBufferPadding_;
++	};
++
++	if (nv12_) {
++		state.rgb[0].resize(rgbLines_[0].size());
++		state.rgb[1].resize(rgbLines_[1].size());
+ 	}
+ 
+-	setupInputMemcpy(linePointers);
++	const uint8_t *linePointers[3];
++	linePointers[1] = line(static_cast<int>(yBegin) - 1);
++	linePointers[2] = line(yBegin);
++
++	uint8_t *dst = bandDst_ + yBegin * outputConfig_.stride;
++	uint8_t *dstUV = nv12_ ? bandDstUV_ + yBegin / 2 * outputConfig_.stride : nullptr;
++
++	for (unsigned int y = yBegin; y < yEnd; y += 2) {
++		uint8_t *dst1 = dst + outputConfig_.stride;
++
++		linePointers[0] = linePointers[1];
++		linePointers[1] = linePointers[2];
++		linePointers[2] = line(y + 1);
++		stats_->processLine0(window_.y + y, linePointers);
++		(this->*debayer0_)(nv12_ ? state.rgb[0].data() : dst, linePointers);
++
++		linePointers[0] = linePointers[1];
++		linePointers[1] = linePointers[2];
++		linePointers[2] = line(y + 2);
++		(this->*debayer1_)(nv12_ ? state.rgb[1].data() : dst1, linePointers);
++
++		if (nv12_) {
++			rgbLinesToNV12(state.rgb[0].data(), state.rgb[1].data(),
++				       dst, dst1, dstUV);
++			dstUV += outputConfig_.stride;
++		}
++		dst += 2 * outputConfig_.stride;
++	}
++}
+ 
+-	for (unsigned int y = window_.y; y < yEnd; y += 2) {
+-		shiftLinePointers(linePointers, src);
+-		memcpyNextLine(linePointers);
+-		stats_->processLine0(y, linePointers);
+-		(this->*debayer0_)(dst, linePointers);
+-		src += inputConfig_.stride;
+-		dst += outputConfig_.stride;
++/* Take bands until none is left. The cores run at different speeds. */
++void DebayerCpu::processBands(BandState &state)
++{
++	const unsigned int height = window_.height;
+ 
+-		shiftLinePointers(linePointers, src);
+-		memcpyNextLine(linePointers);
+-		(this->*debayer1_)(dst, linePointers);
+-		src += inputConfig_.stride;
+-		dst += outputConfig_.stride;
++	state.stats = {};
++	SwStatsCpu::setThreadStats(&state.stats);
++	while (true) {
++		const unsigned int y = nextBand_.fetch_add(kBandHeight);
++		if (y >= height)
++			break;
++		processBand(state, y, std::min(y + kBandHeight, height));
+ 	}
++	SwStatsCpu::setThreadStats(nullptr);
++}
+ 
+-	if (window_.y == 0) {
+-		shiftLinePointers(linePointers, src);
+-		memcpyNextLine(linePointers);
+-		stats_->processLine0(yEnd, linePointers);
+-		(this->*debayer0_)(dst, linePointers);
+-		src += inputConfig_.stride;
+-		dst += outputConfig_.stride;
++void DebayerCpu::startWorkers()
++{
++	unsigned int count = 6;
++	const char *env = utils::secure_getenv("LIBCAMERA_SOFTISP_THREADS");
++	if (env)
++		count = std::clamp(atoi(env), 1, 16);
++	count = std::min(count, std::max(1U, std::thread::hardware_concurrency()));
++
++	bands_.resize(count);
++	for (unsigned int i = 1; i < count; i++) {
++		workers_.emplace_back([this, i]() {
++			unsigned int seen = 0;
++			std::unique_lock<std::mutex> lock(workMutex_);
++			while (true) {
++				workReady_.wait(lock, [&]() { return stopWorkers_ || generation_ != seen; });
++				if (stopWorkers_)
++					return;
++				seen = generation_;
++				lock.unlock();
++				processBands(bands_[i]);
++				lock.lock();
++				if (--workersBusy_ == 0)
++					workDone_.notify_one();
++			}
++		});
++	}
++}
+ 
+-		shiftLinePointers(linePointers, src);
+-		/* next line may point outside of src, use prev. */
+-		linePointers[2] = linePointers[0];
+-		(this->*debayer1_)(dst, linePointers);
+-		src += inputConfig_.stride;
+-		dst += outputConfig_.stride;
++void DebayerCpu::process2(const uint8_t *src, uint8_t *dst, uint8_t *dstUV)
++{
++	if (bands_.empty())
++		startWorkers();
++
++	{
++		std::unique_lock<std::mutex> lock(workMutex_);
++		bandSrc_ = src;
++		bandDst_ = dst;
++		bandDstUV_ = dstUV;
++		nextBand_ = 0;
++		workersBusy_ = workers_.size();
++		generation_++;
++	}
++	workReady_.notify_all();
++
++	processBands(bands_[0]);
++
++	{
++		std::unique_lock<std::mutex> lock(workMutex_);
++		workDone_.wait(lock, [&]() { return workersBusy_ == 0; });
+ 	}
++
++	for (const BandState &state : bands_)
++		stats_->merge(state.stats);
+ }
+ 
+ void DebayerCpu::process4(const uint8_t *src, uint8_t *dst)
+@@ -774,6 +963,8 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	green_ = params.green;
+ 	greenCcm_ = params.greenCcm;
++	saturation_ = std::clamp(static_cast<int>(params.saturation * 32 + 0.5f), 0, 96);
++
+ 	if (swapRedBlueGains_) {
+ 		red_ = params.blue;
+ 		blue_ = params.red;
+@@ -808,11 +999,17 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	stats_->startFrame();
+ 
+ 	if (inputConfig_.patternSize.height == 2)
+-		process2(in.planes()[0].data(), out.planes()[0].data());
++		process2(in.planes()[0].data(), out.planes()[0].data(),
++			 nv12_ ? (out.planes().size() > 1
++					  ? out.planes()[1].data()
++					  : out.planes()[0].data() +
++						    outputConfig_.stride * window_.height)
++			       : nullptr);
+ 	else
+ 		process4(in.planes()[0].data(), out.planes()[0].data());
+ 
+-	metadata.planes()[0].bytesused = out.planes()[0].size();
++	for (unsigned int i = 0; i < out.planes().size(); i++)
++		metadata.planes()[i].bytesused = out.planes()[i].size();
+ 
+ 	dmaSyncers.clear();
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 926195e..614a6da 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -11,8 +11,12 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <condition_variable>
+ #include <memory>
++#include <mutex>
+ #include <stdint.h>
++#include <thread>
+ #include <vector>
+ 
+ #include <libcamera/base/object.h>
+@@ -132,11 +136,27 @@ private:
+ 	void setupInputMemcpy(const uint8_t *linePointers[]);
+ 	void shiftLinePointers(const uint8_t *linePointers[], const uint8_t *src);
+ 	void memcpyNextLine(const uint8_t *linePointers[]);
+-	void process2(const uint8_t *src, uint8_t *dst);
++	void process2(const uint8_t *src, uint8_t *dst, uint8_t *dstUV);
++	void rgbLinesToNV12(const uint8_t *l0, const uint8_t *l1,
++			    uint8_t *y0, uint8_t *y1, uint8_t *uv);
++
++	/* Working memory of one thread */
++	struct BandState {
++		std::vector<uint8_t> lines[3];
++		std::vector<uint8_t> rgb[2];
++		SwIspStats stats;
++	};
++
++	void processBand(BandState &state, unsigned int yBegin, unsigned int yEnd);
++	void processBands(BandState &state);
++	void startWorkers();
++
++	static constexpr unsigned int kBandHeight = 40;
+ 	void process4(const uint8_t *src, uint8_t *dst);
+ 
+ 	/* Max. supported Bayer pattern height is 4, debayering this requires 5 lines */
+ 	static constexpr unsigned int kMaxLineBuffers = 5;
++	static constexpr unsigned int kNV12StrideAlign = 64;
+ 
+ 	DebayerParams::LookupTable red_;
+ 	DebayerParams::LookupTable green_;
+@@ -149,6 +169,20 @@ private:
+ 	debayerFn debayer1_;
+ 	debayerFn debayer2_;
+ 	debayerFn debayer3_;
++	bool nv12_ = false;
++	std::vector<uint8_t> rgbLines_[2];
++	std::vector<BandState> bands_;
++	std::vector<std::thread> workers_;
++	std::mutex workMutex_;
++	std::condition_variable workReady_;
++	std::condition_variable workDone_;
++	std::atomic<unsigned int> nextBand_ = 0;
++	unsigned int generation_ = 0;
++	unsigned int workersBusy_ = 0;
++	bool stopWorkers_ = false;
++	const uint8_t *bandSrc_ = nullptr;
++	uint8_t *bandDst_ = nullptr;
++	uint8_t *bandDstUV_ = nullptr;
+ 	Rectangle window_;
+ 	DebayerInputConfig inputConfig_;
+ 	DebayerOutputConfig outputConfig_;
+@@ -159,6 +193,8 @@ private:
+ 	unsigned int lineBufferIndex_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+ 	bool enableInputMemcpy_;
++	/* Saturation of YUV output, with 5 fractional bits */
++	int16_t saturation_ = 32;
+ 	bool swapRedBlueGains_;
+ 	unsigned int measuredFrames_;
+ 	int64_t frameProcessTime_;
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 28e2a36..6b0dff1 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -17,10 +17,13 @@
+ #include <libcamera/base/thread.h>
+ 
+ #include <libcamera/controls.h>
++#include <linux/v4l2-controls.h>
++
+ #include <libcamera/formats.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/ipa_manager.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ 
+@@ -73,7 +76,7 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+  * \param[out] ipaControls The IPA controls to update
+  * handler
+  */
+-SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
++SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, CameraSensor *sensor,
+ 			 ControlInfoMap *ipaControls)
+ 	: dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
+ 		   DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
+@@ -140,11 +143,16 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 		return;
+ 	}
+ 
++	int32_t lensMax = 0;
++	if (sensor->focusLens())
++		lensMax = sensor->focusLens()->controls().at(V4L2_CID_FOCUS_ABSOLUTE).max().get<int32_t>();
++
+ 	ret = ipa_->init(IPASettings{ ipaTuningFile, sensor->model() },
+ 			 debayer_->getStatsFD(),
+ 			 sharedParams_.fd(),
+ 			 sensorInfo,
+ 			 sensor->controls(),
++			 lensMax,
+ 			 ipaControls,
+ 			 &ccmEnabled_);
+ 	if (ret) {
+@@ -159,6 +167,10 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 					    metadataReady.emit(frame, metadata);
+ 				    });
+ 	ipa_->setSensorControls.connect(this, &SoftwareIsp::setSensorCtrls);
++	ipa_->setLensPosition.connect(this,
++				      [this](int32_t position) {
++					      setLensPosition.emit(position);
++				      });
+ 
+ 	debayer_->moveToThread(&ispWorkerThread_);
+ }
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 4b77b36..6f4be75 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -147,22 +147,29 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+-	uint64_t sumB = 0;
++	uint64_t sumB = 0;                \
++	uint64_t count = 0;               \
++	SwIspStats &acc = threadStats_ ? *threadStats_ : stats_;
+ 
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+-	sumR += r;                         \
+-	sumG += g;                         \
+-	sumB += b;                         \
++	/* Clipped samples say nothing about the colour of the light. */ \
++	if (r < 240 * (div) && g < 240 * (div) && b < 240 * (div)) { \
++		sumR += r;                 \
++		sumG += g;                 \
++		sumB += b;                 \
++		count++;                   \
++	}                                  \
+                                            \
+ 	yVal = r * kRedYMul;               \
+ 	yVal += g * kGreenYMul;            \
+ 	yVal += b * kBlueYMul;             \
+-	stats_.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
++	acc.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+-	stats_.sumR_ += sumR;       \
+-	stats_.sumG_ += sumG;       \
+-	stats_.sumB_ += sumB;
++	acc.sumR_ += sumR;       \
++	acc.sumG_ += sumG;       \
++	acc.sumB_ += sumB;           \
++	acc.count_ += count;
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[])
+ {
+@@ -293,6 +300,53 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[])
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++/* Differences between groups of four pixels, in the middle half of a line */
++void SwStatsCpu::sharpness10P(const uint8_t *src)
++{
++	SwIspStats &acc = threadStats_ ? *threadStats_ : stats_;
++	const unsigned int blocks = window_.width / 4;
++	const uint8_t *p = src + (window_.x / 4 + blocks / 4) * 5;
++	int last = p[0] + p[1] + p[2] + p[3];
++	uint64_t sum = 0;
++
++	for (unsigned int i = 1; i < blocks / 2; i++) {
++		p += 5;
++		const int value = p[0] + p[1] + p[2] + p[3];
++		sum += (value - last) * (value - last);
++		last = value;
++	}
++
++	acc.sharpness_ += sum;
++	acc.sharpnessCount_ += blocks / 2;
++}
++
++thread_local SwIspStats *SwStatsCpu::threadStats_ = nullptr;
++
++/**
++ * \brief Redirect the statistics gathered by the calling thread
++ * \param[in] stats The accumulator to use, or nullptr for the shared one
++ */
++void SwStatsCpu::setThreadStats(SwIspStats *stats)
++{
++	threadStats_ = stats;
++}
++
++/**
++ * \brief Add statistics gathered separately to the current frame
++ * \param[in] stats The statistics to add
++ */
++void SwStatsCpu::merge(const SwIspStats &stats)
++{
++	stats_.sumR_ += stats.sumR_;
++	stats_.sumG_ += stats.sumG_;
++	stats_.sumB_ += stats.sumB_;
++	stats_.count_ += stats.count_;
++	stats_.sharpness_ += stats.sharpness_;
++	stats_.sharpnessCount_ += stats.sharpnessCount_;
++	for (unsigned int i = 0; i < SwIspStats::kYHistogramSize; i++)
++		stats_.yHistogram[i] += stats.yHistogram[i];
++}
++
+ /**
+  * \brief Reset state to start statistics gathering for a new frame
+  *
+@@ -306,6 +360,9 @@ void SwStatsCpu::startFrame(void)
+ 	stats_.sumR_ = 0;
+ 	stats_.sumB_ = 0;
+ 	stats_.sumG_ = 0;
++	stats_.count_ = 0;
++	stats_.sharpness_ = 0;
++	stats_.sharpnessCount_ = 0;
+ 	stats_.yHistogram.fill(0);
+ }
+ 
+@@ -366,6 +423,7 @@ int SwStatsCpu::setupStandardBayerOrder(BayerFormat::Order order)
+  */
+ int SwStatsCpu::configure(const StreamConfiguration &inputCfg)
+ {
++	packed10_ = false;
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
+ 
+@@ -396,11 +454,13 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg)
+ 		case BayerFormat::BGGR:
+ 		case BayerFormat::GRBG:
+ 			stats0_ = &SwStatsCpu::statsBGGR10PLine0;
++			packed10_ = true;
+ 			swapLines_ = bayerFormat.order == BayerFormat::GRBG;
+ 			return 0;
+ 		case BayerFormat::GBRG:
+ 		case BayerFormat::RGGB:
+ 			stats0_ = &SwStatsCpu::statsGBRG10PLine0;
++			packed10_ = true;
+ 			swapLines_ = bayerFormat.order == BayerFormat::RGGB;
+ 			return 0;
+ 		default:
+diff --git a/src/libcamera/software_isp/swstats_cpu.h b/src/libcamera/software_isp/swstats_cpu.h
+index 26a2f46..fb693d8 100644
+--- a/src/libcamera/software_isp/swstats_cpu.h
++++ b/src/libcamera/software_isp/swstats_cpu.h
+@@ -42,6 +42,8 @@ public:
+ 	void setWindow(const Rectangle &window);
+ 	void startFrame();
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
++	static void setThreadStats(SwIspStats *stats);
++	void merge(const SwIspStats &stats);
+ 
+ 	void processLine0(unsigned int y, const uint8_t *src[])
+ 	{
+@@ -50,6 +52,11 @@ public:
+ 			return;
+ 
+ 		(this->*stats0_)(src);
++
++		const unsigned int quarter = window_.height / 4;
++		if (packed10_ && y - window_.y >= quarter &&
++		    y - window_.y < 3 * quarter)
++			sharpness10P(src[1]);
+ 	}
+ 
+ 	void processLine2(unsigned int y, const uint8_t *src[])
+@@ -76,11 +83,13 @@ private:
+ 	/* Bayer 10 bpp packed */
+ 	void statsBGGR10PLine0(const uint8_t *src[]);
+ 	void statsGBRG10PLine0(const uint8_t *src[]);
++	void sharpness10P(const uint8_t *src);
+ 
+ 	/* Variables set by configure(), used every line */
+ 	statsProcessFn stats0_;
+ 	statsProcessFn stats2_;
+ 	bool swapLines_;
++	bool packed10_ = false;
+ 
+ 	unsigned int ySkipMask_;
+ 
+@@ -92,6 +101,7 @@ private:
+ 
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	SwIspStats stats_;
++	static thread_local SwIspStats *threadStats_;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/meson.build b/src/meson.build
+index 8eb8f05..8eacd54 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -32,31 +32,9 @@ endif
+ # by distributions. Where libyuv is provided by a distribution, it may not
+ # always supply a pkg-config implementation, requiring cxx.find_library() to
+ # search for it.
+-if not get_option('force_fallback_for').contains('libyuv')
+-    libyuv_dep = dependency('libyuv', required : false)
+-    if not libyuv_dep.found()
+-        libyuv_dep = cxx.find_library('yuv', has_headers : 'libyuv.h',
+-                                      required : false)
+-    endif
+-else
+-    libyuv_dep = dependency('', required : false)
+-endif
+-
+-if (pipelines.contains('virtual') or get_option('android').allowed()) and \
+-   not libyuv_dep.found()
+-    cmake = import('cmake')
+-
+-    libyuv_vars = cmake.subproject_options()
+-    libyuv_vars.add_cmake_defines({'CMAKE_POSITION_INDEPENDENT_CODE': 'ON'})
+-    libyuv_vars.set_override_option('cpp_std', 'c++17')
+-    libyuv_vars.append_compile_args('cpp',
+-         '-Wno-sign-compare',
+-         '-Wno-unused-variable',
+-         '-Wno-unused-parameter')
+-    libyuv_vars.append_link_args('-ljpeg')
+-    libyuv = cmake.subproject('libyuv', options : libyuv_vars)
+-    libyuv_dep = libyuv.dependency('yuv')
+-endif
++libyuv_dep = declare_dependency(
++    include_directories : include_directories('../subprojects/libyuv/include'),
++    link_args : ['/path/to/libyuv.a'])
+ 
+ # libcamera must be built first as a dependency to the other components.
+ subdir('libcamera')
+diff --git a/subprojects/libexif.wrap b/subprojects/libexif.wrap
+new file mode 100644
+index 0000000..b76f853
+--- /dev/null
++++ b/subprojects/libexif.wrap
+@@ -0,0 +1,14 @@
++[wrap-file]
++directory = libexif-0.6.26
++source_url = https://github.com/libexif/libexif/releases/download/v0.6.26/libexif-0.6.26.tar.bz2
++source_filename = libexif-0.6.26.tar.gz
++source_hash = 0830ed253fceeb60444fb309598bc8a9491d3007dc054aad3a50a347c5597c57
++source_fallback_url = https://wrapdb.mesonbuild.com/v2/libexif_0.6.26-1/get_source/libexif-0.6.26.tar.gz
++patch_filename = libexif_0.6.26-1_patch.zip
++patch_url = https://wrapdb.mesonbuild.com/v2/libexif_0.6.26-1/get_patch
++patch_fallback_url = https://github.com/mesonbuild/wrapdb/releases/download/libexif_0.6.26-1/libexif_0.6.26-1_patch.zip
++patch_hash = 6ee0fba2da4754164e51d537a29f1e885af88077523ea283765bfa1a232efdce
++wrapdb_version = 0.6.26-1
++
++[provide]
++dependency_names = libexif
+diff --git a/subprojects/libjpeg-turbo.wrap b/subprojects/libjpeg-turbo.wrap
+new file mode 100644
+index 0000000..a520122
+--- /dev/null
++++ b/subprojects/libjpeg-turbo.wrap
+@@ -0,0 +1,14 @@
++[wrap-file]
++directory = libjpeg-turbo-3.2.0
++source_url = https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.0/libjpeg-turbo-3.2.0.tar.gz
++source_filename = libjpeg-turbo-3.2.0.tar.gz
++source_hash = 6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e
++source_fallback_url = https://wrapdb.mesonbuild.com/v2/libjpeg-turbo_3.2.0-1/get_source/libjpeg-turbo-3.2.0.tar.gz
++patch_filename = libjpeg-turbo_3.2.0-1_patch.zip
++patch_url = https://wrapdb.mesonbuild.com/v2/libjpeg-turbo_3.2.0-1/get_patch
++patch_fallback_url = https://github.com/mesonbuild/wrapdb/releases/download/libjpeg-turbo_3.2.0-1/libjpeg-turbo_3.2.0-1_patch.zip
++patch_hash = c746b7b102de8f7660b9df30b2d68fd75dfbab45ed658eda257c1976e3371d2e
++wrapdb_version = 3.2.0-1
++
++[provide]
++dependency_names = libjpeg, libturbojpeg

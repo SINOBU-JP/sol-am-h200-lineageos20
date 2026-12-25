@@ -1,0 +1,1191 @@
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 5fef79d..fe017d0 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -13,36 +13,26 @@
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+      See the License for the specific language governing permissions and
+      limitations under the License.
++
++     Modified 2026 for the SK Telecom SOL (AM-H200): runs as an ordinary app.
+ -->
+ 
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     package="com.android.fmradio"
+-    android:sharedUserId="android.uid.system"
+     android:versionCode="2"
+     android:versionName="2.0" >
+ 
+     <!-- FM uses AudioPatch which is new in sdk 21 -->
+     <uses-sdk
+         android:minSdkVersion="26"
+-        android:targetSdkVersion="30"
+-        android:usesCleartextTraffic="false" />
++        android:targetSdkVersion="30" />
+ 
+-    <uses-permission android:name="android.permission.ACCESS_BROADCAST_RADIO" />
+     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+-    <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION" />
+     <uses-permission android:name="android.permission.BLUETOOTH" />
+-    <uses-permission android:name="android.permission.CAPTURE_AUDIO_OUTPUT" />
+-    <uses-permission android:name="android.permission.CAPTURE_TUNER_AUDIO_INPUT" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+-    <uses-permission android:name="android.permission.INTERNET" />
+-    <uses-permission android:name="android.permission.MODIFY_AUDIO_ROUTING" />
+     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+-    <uses-permission android:name="android.permission.MOUNT_UNMOUNT_FILESYSTEMS" />
+-    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
+-    <uses-permission android:name="com.android.fmradio.recordings.permission.PLAY_RECORDING" />
+ 
+     <application
+         android:hardwareAccelerated="true"
+@@ -54,8 +44,7 @@
+             android:label="@string/app_name"
+             android:launchMode="standard"
+             android:theme="@style/AppTheme"
+-            android:exported="true"
+-            android:usesCleartextTraffic="false" >
++            android:exported="true" >
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LAUNCHER" />
+diff --git a/src/com/android/fmradio/FmMainActivity.java b/src/com/android/fmradio/FmMainActivity.java
+index da6f94d..07b99be 100644
+--- a/src/com/android/fmradio/FmMainActivity.java
++++ b/src/com/android/fmradio/FmMainActivity.java
+@@ -12,15 +12,16 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified 2026 for the SK Telecom SOL (AM-H200): recordings are opened
++ * through MediaStore instead of a separate provider app.
+  */
+-
+ package com.android.fmradio;
+ 
+ import java.lang.reflect.Field;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+-import android.Manifest;
+ import android.app.Activity;
+ import android.app.FragmentManager;
+ import android.content.ActivityNotFoundException;
+@@ -889,11 +890,13 @@ public class FmMainActivity extends Activity implements FmFavoriteEditDialog.Edi
+                         public void onActionTriggered() {
+                             Intent playMusicIntent = new Intent(Intent.ACTION_VIEW);
+                             try {
+-                                playMusicIntent.setComponent(new ComponentName(
+-                                        "com.android.fmradio.recordings",
+-                                        "com.android.fmradio.recordings.PlayRecording"));
+-                                playMusicIntent.putExtra("path", playUri.toString());
+-                                playMusicIntent.putExtra("type", "audio/3gpp");
++                                Uri media = findRecording(playUri.getPath());
++                                if (media == null) {
++                                    Log.w(TAG, "onActivityResult, recording is not in MediaStore");
++                                    return;
++                                }
++                                playMusicIntent.setDataAndType(media, "audio/3gpp");
++                                playMusicIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                 startActivity(playMusicIntent);
+                             } catch (ActivityNotFoundException e2) {
+                                 // No activity respond
+@@ -944,24 +947,20 @@ public class FmMainActivity extends Activity implements FmFavoriteEditDialog.Edi
+         refreshPopupMenuItem(false);
+         refreshPlayButton(false);
+ 
+-        int recordAudioPermission = checkSelfPermission(Manifest.permission.RECORD_AUDIO);
+-        List<String> mPermissionStrings = new ArrayList<String>();
+-        boolean mRequest = false;
+-
+-        if (recordAudioPermission != PackageManager.PERMISSION_GRANTED) {
+-            mPermissionStrings.add(Manifest.permission.RECORD_AUDIO);
+-            mRequest = true;
+-        }
+-        if (mRequest == true) {
+-            String[] mPermissionList = new String[mPermissionStrings.size()];
+-            mPermissionList = mPermissionStrings.toArray(mPermissionList);
+-            requestPermissions(mPermissionList, PERMISSION_REQUEST_POWER_ON);
+-            return;
+-        }
++        // the sound comes from the tuner, the microphone is not used
+         mService.setRecordingPermission(true);
+         mService.powerUpAsync(FmUtils.computeFrequency(mCurrentStation));
+     }
+ 
++    private Uri findRecording(String path) {
++        Uri base = android.provider.MediaStore.Files.getContentUri("external");
++        try (android.database.Cursor c = getContentResolver().query(base, new String[] { "_id" },
++                "_data=?", new String[] { path }, null)) {
++            return c != null && c.moveToFirst()
++                    ? android.content.ContentUris.withAppendedId(base, c.getLong(0)) : null;
++        }
++    }
++
+     /**
+      * Power down FM
+      */
+diff --git a/src/com/android/fmradio/FmNative.java b/src/com/android/fmradio/FmNative.java
+index 5c019ae..6daa65b 100644
+--- a/src/com/android/fmradio/FmNative.java
++++ b/src/com/android/fmradio/FmNative.java
+@@ -12,155 +12,173 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified 2026 for the SK Telecom SOL (AM-H200): the JNI library is replaced
++ * by a client of the solfmd daemon. RDS is not available.
+  */
+-
+ package com.android.fmradio;
+ 
+-/**
+- * This class define FM native interface, will description FM native interface
+- */
+-public class FmNative {
+-    static {
+-        System.loadLibrary("fmjni");
++import android.net.LocalSocket;
++import android.net.LocalSocketAddress;
++import android.util.Log;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.util.ArrayList;
++
++/** Tuner control. Every call except stopScan() is made from the service's handler thread. */
++class FmNative {
++    private static final String TAG = "FmNative";
++    private static final int LOW_KHZ = 87500;
++    private static final int HIGH_KHZ = 108000;
++    private static final int COMMAND_MS = 9000;
++    private static final int SEARCH_MS = 90000;
++
++    private static volatile LocalSocket sControl;
++    private static BufferedReader sReader;
++    private static volatile boolean sMuted;
++
++    static LocalSocket connect(String hello) throws IOException {
++        LocalSocket s = new LocalSocket();
++        try {
++            s.connect(new LocalSocketAddress("solfm", LocalSocketAddress.Namespace.ABSTRACT));
++            s.getOutputStream().write(hello.getBytes());
++        } catch (IOException e) {
++            s.close();
++            throw e;
++        }
++        return s;
++    }
++
++    private static void send(String line) throws IOException {
++        LocalSocket s = sControl;
++        if (s == null) throw new IOException("tuner is off");
++        s.getOutputStream().write((line + "\n").getBytes());
++    }
++
++    private static String readLine() throws IOException {
++        String l = sReader.readLine();
++        if (l == null) throw new IOException("solfmd closed the connection");
++        return l;
+     }
+ 
+-    /**
+-     * Open FM device, call before power up
+-     *
+-     * @return (true,success; false, failed)
+-     */
+-    static native boolean openDev();
+-
+-    /**
+-     * Close FM device, call after power down
+-     *
+-     * @return (true, success; false, failed)
+-     */
+-    static native boolean closeDev();
+-
+-    /**
+-     * power up FM with frequency use long antenna
+-     *
+-     * @param frequency frequency(50KHZ, 87.55; 100KHZ, 87.5)
+-     *
+-     * @return (true, success; false, failed)
+-     */
+-    static native boolean powerUp(float frequency);
+-
+-    /**
+-     * Power down FM
+-     *
+-     * @param type (0, FMRadio; 1, FMTransimitter)
+-     *
+-     * @return (true, success; false, failed)
+-     */
+-    static native boolean powerDown(int type);
+-
+-    /**
+-     * tune to frequency
+-     *
+-     * @param frequency frequency(50KHZ, 87.55; 100KHZ, 87.5)
+-     *
+-     * @return (true, success; false, failed)
+-     */
+-    static native boolean tune(float frequency);
+-
+-    /**
+-     * seek with frequency in direction
+-     *
+-     * @param frequency frequency(50KHZ, 87.55; 100KHZ, 87.5)
+-     * @param isUp (true, next station; false previous station)
+-     *
+-     * @return frequency(float)
+-     */
+-    static native float seek(float frequency, boolean isUp);
+-
+-    /**
+-     * Auto scan(from 87.50-108.00)
+-     *
+-     * @return The scan station array(short)
+-     */
+-    static native short[] autoScan();
+-
+-    /**
+-     * Stop scan, also can stop seek, other native when scan should call stop
+-     * scan first, else will execute wait auto scan finish
+-     *
+-     * @return (true, can stop scan process; false, can't stop scan process)
+-     */
+-    static native boolean stopScan();
+-
+-    /**
+-     * Open or close rds fuction
+-     *
+-     * @param rdson The rdson (true, open; false, close)
+-     *
+-     * @return rdsset
+-     */
+-    static native int setRds(boolean rdson);
+-
+-    /**
+-     * Read rds events
+-     *
+-     * @return rds event type
+-     */
+-    static native short readRds();
+-
+-    /**
+-     * Get program service(program name)
+-     *
+-     * @return The program name
+-     */
+-    static native byte[] getPs();
+-
+-    /**
+-     * Get radio text, RDS standard does not support Chinese character
+-     *
+-     * @return The LRT (Last Radio Text) bytes
+-     */
+-    static native byte[] getLrText();
+-
+-    /**
+-     * Active alternative frequencies
+-     *
+-     * @return The frequency(float)
+-     */
+-    static native short activeAf();
+-
+-    /**
+-     * Mute or unmute FM voice
+-     *
+-     * @param mute (true, mute; false, unmute)
+-     *
+-     * @return (true, success; false, failed)
+-     */
+-    static native int setMute(boolean mute);
+-
+-    /**
+-     * Inquiry if RDS is support in driver
+-     *
+-     * @return (1, support; 0, NOT support; -1, error)
+-     */
+-    static native int isRdsSupport();
+-
+-    /**
+-     * Switch antenna
+-     *
+-     * @param antenna antenna (0, long antenna, 1 short antenna)
+-     *
+-     * @return (0, success; 1 failed; 2 not support)
+-     */
+-    static native int switchAntenna(int antenna);
+-
+-    // Method declarations for MTK libfmjni, needed for registerNativeMethods
+-    static native int readRssi();
+-    static native boolean stereoMono();
+-    static native boolean setStereoMono(boolean b);
+-    static native short readCapArray();
+-    static native short readRdsBler();
+-    static native short[] emcmd(short[] s);
+-    static native boolean emsetth(int a, int b);
+-    static native int[] getHardwareVersion();
+-    static native boolean setDesenseChannel(float f, int a);
+-    static native boolean setDesenseList(int a, float f);
++    /** Sends a command and skips events until its reply arrives. */
++    private static boolean command(String line) throws IOException {
++        sControl.setSoTimeout(COMMAND_MS);
++        send(line);
++        String r;
++        do { r = readLine(); } while (!r.startsWith("R "));
++        Log.d(TAG, line + " -> " + r);
++        return r.equals("R ok");
++    }
++
++    private static void close() {
++        LocalSocket s = sControl;
++        sControl = null;
++        sReader = null;
++        if (s != null) {
++            try { s.close(); } catch (IOException e) { Log.w(TAG, "close", e); }
++        }
++    }
++
++    private static int khz(float mhz) { return Math.round(mhz * 10) * 100; }
++
++    static synchronized boolean openDev() { return true; }
++
++    static synchronized boolean closeDev() { close(); return true; }
++
++    static synchronized boolean powerUp(float frequency) {
++        close();
++        try {
++            sControl = connect("CTL\n");
++            sControl.setSoTimeout(COMMAND_MS);
++            sReader = new BufferedReader(new InputStreamReader(sControl.getInputStream()));
++            if (readLine().equals("R ok") && command("ON " + LOW_KHZ + " " + HIGH_KHZ)
++                    && command("TUNE " + khz(frequency))) {
++                return true;
++            }
++        } catch (IOException e) {
++            Log.e(TAG, "powerUp", e);
++        }
++        close();
++        return false;
++    }
++
++    static synchronized boolean powerDown(int type) {
++        if (sControl != null) {
++            try { command("OFF"); } catch (IOException e) { Log.w(TAG, "powerDown", e); }
++        }
++        close();
++        return true;
++    }
++
++    static synchronized boolean tune(float frequency) {
++        try {
++            return sControl != null && command("TUNE " + khz(frequency));
++        } catch (IOException e) {
++            Log.e(TAG, "tune", e);
++            return false;
++        }
++    }
++
++    /** Waits for the end of a search; adds the stations reported on the way to found. */
++    private static int search(String line, ArrayList<Integer> found) throws IOException {
++        if (sControl == null || !command(line)) return -1;
++        sControl.setSoTimeout(SEARCH_MS);
++        while (true) {
++            String l = readLine();
++            if (l.startsWith("E cancel")) return -1;
++            if (l.startsWith("E tune ") && found != null) found.add(Integer.parseInt(l.substring(7)));
++            if (l.startsWith("E seek ")) return Integer.parseInt(l.substring(7));
++        }
++    }
++
++    static synchronized float seek(float frequency, boolean isUp) {
++        try {
++            int k = search(isUp ? "SEEK 1" : "SEEK 0", null);
++            return k < 0 ? frequency : k / 1000f;
++        } catch (IOException e) {
++            Log.e(TAG, "seek", e);
++            return frequency;
++        }
++    }
++
++    /** @return stations in units of 100 kHz, null when nothing was found */
++    static synchronized short[] autoScan() {
++        try {
++            ArrayList<Integer> found = new ArrayList<>();
++            int last = search("SCAN", found);
++            if (last < 0) return null;
++            if (!found.contains(last)) found.add(last);
++            short[] r = new short[found.size()];
++            for (int i = 0; i < r.length; i++) r[i] = (short) (found.get(i) / 100);
++            return r;
++        } catch (IOException e) {
++            Log.e(TAG, "autoScan", e);
++            return null;
++        }
++    }
++
++    /** Called from another thread while a search holds the lock. */
++    static boolean stopScan() {
++        try {
++            send("CANCEL");
++            return true;
++        } catch (IOException e) {
++            return false;
++        }
++    }
++
++    static int setMute(boolean mute) { sMuted = mute; return 0; }
++    static boolean isMuted() { return sMuted; }
++
++    static int switchAntenna(int antenna) { return 0; }
++
++    static int isRdsSupport() { return 0; }
++    static int setRds(boolean rdson) { return 0; }
++    static short readRds() { return 0; }
++    static byte[] getPs() { return new byte[0]; }
++    static byte[] getLrText() { return new byte[0]; }
++    static short activeAf() { return 0; }
+ }
+diff --git a/src/com/android/fmradio/FmPcmSource.java b/src/com/android/fmradio/FmPcmSource.java
+new file mode 100644
+index 0000000..75ea900
+--- /dev/null
++++ b/src/com/android/fmradio/FmPcmSource.java
+@@ -0,0 +1,88 @@
++/*
++ * Copyright (C) 2026 The SOL porting project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.fmradio;
++
++import android.media.AudioFormat;
++import android.media.AudioRecord;
++import android.net.LocalSocket;
++import android.util.Log;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.Arrays;
++
++/** Receives the tuner's 48 kHz stereo sound from solfmd; stands in for AudioRecord. */
++class FmPcmSource {
++    static final int SAMPLE_RATE = 48000;
++    private static final String TAG = "FmPcmSource";
++    private volatile LocalSocket mSocket;
++    private volatile boolean mRecording;
++
++    int getRecordingState() {
++        return mRecording ? AudioRecord.RECORDSTATE_RECORDING : AudioRecord.RECORDSTATE_STOPPED;
++    }
++
++    void startRecording() { mRecording = true; }
++
++    void stop() {
++        mRecording = false;
++        LocalSocket s = mSocket;
++        mSocket = null;
++        if (s != null) {
++            try { s.close(); } catch (IOException e) { Log.w(TAG, "close", e); }
++        }
++    }
++
++    void release() { stop(); }
++
++    /** Fills the buffer; returns -1 after a short pause when no sound arrives. */
++    int read(byte[] buffer, int offset, int size) {
++        try {
++            LocalSocket s = mSocket;
++            if (s == null) {
++                s = FmNative.connect("PCM\n");
++                s.setSoTimeout(2000);
++                mSocket = s;
++            }
++            InputStream in = s.getInputStream();
++            int n = 0;
++            while (n < size) {
++                int r = in.read(buffer, offset + n, size - n);
++                if (r < 0) throw new IOException("end of stream");
++                n += r;
++            }
++            if (FmNative.isMuted()) Arrays.fill(buffer, offset, offset + size, (byte) 0);
++            return size;
++        } catch (IOException e) {
++            Log.w(TAG, "read: " + e);
++            boolean again = mRecording;
++            stop();
++            mRecording = again;
++            try {
++                Thread.sleep(300);
++            } catch (InterruptedException x) {
++                Thread.currentThread().interrupt();
++            }
++            return -1;
++        }
++    }
++
++    AudioFormat getFormat() {
++        return new AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
++                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
++                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build();
++    }
++}
+diff --git a/src/com/android/fmradio/FmService.java b/src/com/android/fmradio/FmService.java
+index bd62fbe..32b6a12 100644
+--- a/src/com/android/fmradio/FmService.java
++++ b/src/com/android/fmradio/FmService.java
+@@ -12,8 +12,10 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified 2026 for the SK Telecom SOL (AM-H200): sound comes from
++ * solfmd and is always played through AudioTrack; no system-only audio APIs.
+  */
+-
+ package com.android.fmradio;
+ 
+ import android.app.ActivityManager;
+@@ -34,20 +36,12 @@ import android.content.IntentFilter;
+ import android.content.res.Configuration;
+ import android.database.Cursor;
+ import android.graphics.Bitmap;
+-import android.media.AudioDevicePort;
+-import android.media.AudioDevicePortConfig;
++import android.media.AudioAttributes;
++import android.media.AudioDeviceInfo;
+ import android.media.AudioFormat;
+ import android.media.AudioManager;
+ import android.media.AudioManager.OnAudioFocusChangeListener;
+-import android.media.AudioManager.OnAudioPortUpdateListener;
+-import android.media.AudioMixPort;
+-import android.media.AudioPatch;
+-import android.media.AudioPort;
+-import android.media.AudioPortConfig;
+-import android.media.AudioRecord;
+-import android.media.AudioSystem;
+ import android.media.AudioTrack;
+-import android.media.MediaRecorder;
+ import android.net.Uri;
+ import android.os.Binder;
+ import android.os.Bundle;
+@@ -59,6 +53,7 @@ import android.os.Message;
+ import android.os.PowerManager;
+ import android.os.PowerManager.WakeLock;
+ import android.os.Process;
++import android.os.SystemClock;
+ import android.text.TextUtils;
+ import android.util.Log;
+ 
+@@ -106,12 +101,6 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     // ignore audio data
+     private static final int AUDIO_FRAMES_TO_IGNORE_COUNT = 3;
+ 
+-    // Set audio policy for FM
+-    // should check AUDIO_POLICY_FORCE_FOR_MEDIA in audio_policy.h
+-    private static final int FOR_PROPRIETARY = 1;
+-    // Forced Use value
+-    private int mForcedUseForMedia;
+-
+     // FM recorder
+     FmRecorder mFmRecorder = null;
+     private BroadcastReceiver mSdcardListener = null;
+@@ -215,8 +204,6 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     // The latest status for mute/unmute
+     private boolean mIsMuted = false;
+ 
+-    // Audio Patch
+-    private AudioPatch mAudioPatch = null;
+     private Object mRenderLock = new Object();
+ 
+     private Notification.Builder mNotificationBuilder = null;
+@@ -309,7 +296,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+                     focusChanged(AudioManager.AUDIOFOCUS_LOSS);
+ 
+                     // Need check to switch to earphone mode for audio will
+-                    // change to AudioSystem.FORCE_NONE
++                    // change to the default output
+                     setForceUse(false);
+ 
+                     // Notify UI change to earphone mode, false means not speaker mode
+@@ -376,9 +363,63 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     }
+ 
+     private void setForceUse(boolean isSpeaker) {
+-        mForcedUseForMedia = isSpeaker ? AudioSystem.FORCE_SPEAKER : AudioSystem.FORCE_NONE;
+-        AudioSystem.setForceUse(FOR_PROPRIETARY, mForcedUseForMedia);
++        boolean changed = mIsRoutedToSpeaker != isSpeaker;
+         mIsSpeakerUsed = isSpeaker;
++        if (changed && isRender()) {
++            // a track that is already playing can stay on its old output, open a new one
++            mIsRoutedToSpeaker = isSpeaker;
++            startRender();
++        } else {
++            routeAudio(isSpeaker);
++        }
++    }
++
++    // Send our own track to the speaker, or let the system pick the output
++    private synchronized void routeAudio(boolean isSpeaker) {
++        mIsRoutedToSpeaker = isSpeaker;
++        if (mAudioTrack == null) {
++            return;
++        }
++        routeTrack(mAudioTrack, isSpeaker);
++    }
++
++    // The output that was asked for, applied to one track. Also called from the render
++    // thread, so it must not take the service lock.
++    private void routeTrack(AudioTrack track, boolean isSpeaker) {
++        AudioDeviceInfo speaker = null;
++        AudioDeviceInfo other = null;
++        if (isSpeaker) {
++            for (AudioDeviceInfo d : mAudioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
++                if (d.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
++                    speaker = d;
++                } else if (d.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET
++                        || d.getType() == AudioDeviceInfo.TYPE_WIRED_HEADPHONES) {
++                    other = d;
++                }
++            }
++            // AudioTrack drops the request when the idle output happens to be on the speaker
++            // already, and playback then starts on the earphones. Asking for another device
++            // first makes the speaker request a real change.
++            if (speaker != null && other != null) {
++                track.setPreferredDevice(other);
++            }
++        }
++        boolean ok = track.setPreferredDevice(speaker);
++        Log.d(TAG, "routeTrack, speaker " + isSpeaker + ", found " + (speaker != null) + ", " + ok);
++    }
++
++    // Start a track on the output that was asked for. The system honors a preferred device only
++    // while every playing track wants one, and it looks only when a track starts, so the
++    // previous track has to be off the mixer by then.
++    private void playRouted(AudioTrack track) throws InterruptedException {
++        long wait = mLastTrackEnd + TRACK_DRAIN_MS - SystemClock.elapsedRealtime();
++        if (wait > 0) {
++            Thread.sleep(wait);
++        }
++        if (mIsRoutedToSpeaker) {
++            routeTrack(track, true);
++        }
++        track.play();
+     }
+ 
+     /**
+@@ -403,7 +444,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     }
+ 
+     private synchronized void startRender() {
+-        Log.d(TAG, "startRender " + AudioSystem.getForceUse(FOR_PROPRIETARY));
++        Log.d(TAG, "startRender, speaker " + mIsRoutedToSpeaker);
+ 
+         exitRenderThread();
+ 
+@@ -454,36 +495,21 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     }
+ 
+     private Thread mRenderThread = null;
+-    private AudioRecord mAudioRecord = null;
++    private FmPcmSource mAudioRecord = null;
+     private AudioTrack mAudioTrack = null;
+-    private static final int SAMPLE_RATE = 44100;
+-    private static final int CHANNEL_CONFIG = AudioFormat.CHANNEL_CONFIGURATION_STEREO;
+-    private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
+-    private static final int RECORD_BUF_SIZE = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+-            CHANNEL_CONFIG, AUDIO_FORMAT);
++    private static final int SAMPLE_RATE = FmPcmSource.SAMPLE_RATE;
++    private static final int RECORD_BUF_SIZE = 4096;
++    // 0.2 s
++    private static final int TRACK_BUF_SIZE = SAMPLE_RATE * 4 / 5;
+     private boolean mIsRender = false;
+-
+-    AudioDevicePort mAudioSource = null;
+-    AudioDevicePort mAudioSink = null;
++    private volatile boolean mIsRoutedToSpeaker = false;
++    private static final int TRACK_DRAIN_MS = 250;
++    private volatile long mLastTrackEnd = 0;
+ 
+     private boolean isRendering() {
+         return mIsRender;
+     }
+ 
+-    private void startAudioTrack() {
+-        if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_STOPPED) {
+-            ArrayList<AudioPatch> patches = new ArrayList<AudioPatch>();
+-            mAudioManager.listAudioPatches(patches);
+-            mAudioTrack.play();
+-        }
+-    }
+-
+-    private void stopAudioTrack() {
+-        if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+-            mAudioTrack.stop();
+-        }
+-    }
+-
+     class RenderThread extends Thread {
+         private int mCurrentFrame = 0;
+         private boolean isAudioFrameNeedIgnore() {
+@@ -500,12 +526,12 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+                         // Speaker mode or BT a2dp mode will come here and keep reading and writing.
+                         // If we want FM sound output from speaker or BT a2dp, we must record data
+                         // to AudioRecrd and write data to AudioTrack.
+-                        if (mAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_STOPPED) {
++                        if (mAudioRecord.getRecordingState() == android.media.AudioRecord.RECORDSTATE_STOPPED) {
+                             mAudioRecord.startRecording();
+                         }
+ 
+                         if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_STOPPED) {
+-                            mAudioTrack.play();
++                            playRouted(mAudioTrack);
+                         }
+                         int size = mAudioRecord.read(buffer, 0, RECORD_BUF_SIZE);
+                         // check whether need to ignore first 3 frames audio data from AudioRecord
+@@ -538,9 +564,10 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+                             mAudioTrack.pause();
+                             mAudioTrack.flush();
+                             mAudioTrack.stop();
++                            mLastTrackEnd = SystemClock.elapsedRealtime();
+                         }
+ 
+-                        if (mAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
++                        if (mAudioRecord.getRecordingState() == android.media.AudioRecord.RECORDSTATE_RECORDING) {
+                             mAudioRecord.stop();
+                         }
+ 
+@@ -552,11 +579,14 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+             } catch (InterruptedException e) {
+                 Log.d(TAG, "RenderThread.run, thread is interrupted, need exit thread");
+             } finally {
+-                if (mAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
++                if (mAudioRecord.getRecordingState() == android.media.AudioRecord.RECORDSTATE_RECORDING) {
+                     mAudioRecord.stop();
+                 }
+                 if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
++                    mAudioTrack.pause();
++                    mAudioTrack.flush();
+                     mAudioTrack.stop();
++                    mLastTrackEnd = SystemClock.elapsedRealtime();
+                 }
+             }
+         }
+@@ -568,7 +598,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     }
+ 
+     private boolean isSpeakerPhoneOn() {
+-        return (mForcedUseForMedia == AudioSystem.FORCE_SPEAKER);
++        return mIsRoutedToSpeaker;
+     }
+ 
+     /**
+@@ -1140,11 +1170,6 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+ 
+         if (isSdcardReady(sRecordingSdcard)) {
+             mFmRecorder.startRecording(mContext);
+-            if (mAudioPatch != null) {
+-                Log.d(TAG, "Switching to SW rendering on recording start");
+-                releaseAudioPatch();
+-                startRender();
+-            }
+         } else {
+             onRecorderError(FmRecorder.ERROR_SDCARD_NOT_PRESENT);
+         }
+@@ -1294,7 +1319,6 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+ 
+         registerFmBroadcastReceiver();
+         registerSdcardReceiver();
+-        registerAudioPortUpdateListener();
+ 
+         HandlerThread handlerThread = new HandlerThread("FmRadioServiceThread");
+         handlerThread.start();
+@@ -1308,146 +1332,22 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         createRenderThread();
+     }
+ 
+-    private void registerAudioPortUpdateListener() {
+-        if (mAudioPortUpdateListener == null) {
+-            mAudioPortUpdateListener = new FmOnAudioPortUpdateListener();
+-            mAudioManager.registerAudioPortUpdateListener(mAudioPortUpdateListener);
+-        }
+-    }
+-
+-    private void unregisterAudioPortUpdateListener() {
+-        if (mAudioPortUpdateListener != null) {
+-            mAudioManager.unregisterAudioPortUpdateListener(mAudioPortUpdateListener);
+-            mAudioPortUpdateListener = null;
+-        }
+-    }
+-
+     // This function may be called in different threads.
+     // Need to add "synchronized" to make sure mAudioRecord and mAudioTrack are the newest.
+     // Thread 1: onCreate() or startRender()
+-    // Thread 2: onAudioPatchListUpdate() or startRender()
++    // Thread 2: the handler thread
+     private synchronized void initAudioRecordSink() {
+-        mAudioRecord = new AudioRecord(MediaRecorder.AudioSource.RADIO_TUNER,
+-                SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT, RECORD_BUF_SIZE);
+-        mAudioTrack = new AudioTrack(AudioManager.STREAM_MUSIC,
+-                SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT, RECORD_BUF_SIZE, AudioTrack.MODE_STREAM);
+-    }
+-
+-    private synchronized int createAudioPatch() {
+-        Log.d(TAG, "createAudioPatch");
+-        int status = AudioManager.SUCCESS;
+-        if (mAudioPatch != null) {
+-            Log.d(TAG, "createAudioPatch, mAudioPatch is not null, return");
+-            return status;
+-        }
+-
+-        mAudioSource = null;
+-        mAudioSink = null;
+-        ArrayList<AudioPort> ports = new ArrayList<AudioPort>();
+-        mAudioManager.listAudioPorts(ports);
+-        for (AudioPort port : ports) {
+-            if (port instanceof AudioDevicePort) {
+-                int type = ((AudioDevicePort) port).type();
+-                String name = AudioSystem.getOutputDeviceName(type);
+-                if (type == AudioSystem.DEVICE_IN_FM_TUNER) {
+-                    mAudioSource = (AudioDevicePort) port;
+-                } else if (type == AudioSystem.DEVICE_OUT_WIRED_HEADSET ||
+-                        type == AudioSystem.DEVICE_OUT_WIRED_HEADPHONE) {
+-                    mAudioSink = (AudioDevicePort) port;
+-                }
+-            }
+-        }
+-        if (mAudioSource != null && mAudioSink != null) {
+-            AudioDevicePortConfig sourceConfig = (AudioDevicePortConfig) mAudioSource
+-                    .activeConfig();
+-            AudioDevicePortConfig sinkConfig = (AudioDevicePortConfig) mAudioSink.activeConfig();
+-            AudioPatch[] audioPatchArray = new AudioPatch[] {null};
+-            status = mAudioManager.createAudioPatch(audioPatchArray,
+-                    new AudioPortConfig[] {sourceConfig},
+-                    new AudioPortConfig[] {sinkConfig});
+-            mAudioPatch = audioPatchArray[0];
+-        }
+-        return status;
+-    }
+-
+-    private FmOnAudioPortUpdateListener mAudioPortUpdateListener = null;
+-
+-    private class FmOnAudioPortUpdateListener implements OnAudioPortUpdateListener {
+-        /**
+-         * Callback method called upon audio port list update.
+-         * @param portList the updated list of audio ports
+-         */
+-        @Override
+-        public void onAudioPortListUpdate(AudioPort[] portList) {
+-            // Ingore audio port update
+-        }
+-
+-        /**
+-         * Callback method called upon audio patch list update.
+-         *
+-         * @param patchList the updated list of audio patches
+-         */
+-        @Override
+-        public void onAudioPatchListUpdate(AudioPatch[] patchList) {
+-            if (mPowerStatus != POWER_UP) {
+-                Log.d(TAG, "onAudioPatchListUpdate, not power up");
+-                return;
+-            }
+-
+-            if (!mIsAudioFocusHeld) {
+-                Log.d(TAG, "onAudioPatchListUpdate no audio focus");
+-                return;
+-            }
+-
+-            if (mAudioPatch != null) {
+-                ArrayList<AudioPatch> patches = new ArrayList<AudioPatch>();
+-                mAudioManager.listAudioPatches(patches);
+-                // When BT or WFD is connected, native will remove the patch (mixer -> device).
+-                // Need to recreate AudioRecord and AudioTrack for this case.
+-                if (isPatchMixerToDeviceRemoved(patches)) {
+-                    Log.d(TAG, "onAudioPatchListUpdate reinit for BT or WFD connected");
+-                    startRender();
+-                    return;
+-                }
+-                if (isPatchMixerToEarphone(patches)) {
+-                    stopRender();
+-                } else {
+-                    releaseAudioPatch();
+-                    startRender();
+-                }
+-            } else if (mIsRender) {
+-                ArrayList<AudioPatch> patches = new ArrayList<AudioPatch>();
+-                mAudioManager.listAudioPatches(patches);
+-                if (isPatchMixerToEarphone(patches)) {
+-                    int status;
+-                    stopAudioTrack();
+-                    stopRender();
+-                    status = createAudioPatch();
+-                    if (status != AudioManager.SUCCESS){
+-                       Log.d(TAG, "onAudioPatchListUpdate: fallback as createAudioPatch failed");
+-                       startRender();
+-                    }
+-                }
+-            }
+-        }
+-
+-        /**
+-         * Callback method called when the mediaserver dies
+-         */
+-        @Override
+-        public void onServiceDied() {
+-            enableFmAudio(false);
+-        }
+-    }
+-
+-    private synchronized void releaseAudioPatch() {
+-        if (mAudioPatch != null) {
+-            Log.d(TAG, "releaseAudioPatch");
+-            mAudioManager.releaseAudioPatch(mAudioPatch);
+-            mAudioPatch = null;
+-        }
+-        mAudioSource = null;
+-        mAudioSink = null;
++        mAudioRecord = new FmPcmSource();
++        mAudioTrack = new AudioTrack.Builder()
++                .setAudioAttributes(new AudioAttributes.Builder()
++                        .setUsage(AudioAttributes.USAGE_MEDIA)
++                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
++                .setAudioFormat(new AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
++                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
++                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
++                .setBufferSizeInBytes(TRACK_BUF_SIZE)
++                .setTransferMode(AudioTrack.MODE_STREAM).build();
++        routeAudio(mIsRoutedToSpeaker);
+     }
+ 
+     private void registerFmBroadcastReceiver() {
+@@ -1485,8 +1385,6 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         }
+         stopRender();
+         exitRenderThread();
+-        releaseAudioPatch();
+-        unregisterAudioPortUpdateListener();
+         super.onDestroy();
+     }
+ 
+@@ -1696,92 +1594,13 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+                 return;
+             }
+ 
+-            startAudioTrack();
+-            startPatchOrRender();
+-        } else {
+-            releaseAudioPatch();
+-            stopRender();
+-        }
+-    }
+-
+-    private void startPatchOrRender() {
+-        ArrayList<AudioPatch> patches = new ArrayList<AudioPatch>();
+-        mAudioManager.listAudioPatches(patches);
+-        if (mAudioPatch == null) {
+-            if (isPatchMixerToEarphone(patches)) {
+-                int status;
+-                stopAudioTrack();
+-                stopRender();
+-                status = createAudioPatch();
+-                if (status != AudioManager.SUCCESS){
+-                   Log.d(TAG, "startPatchOrRender: fallback as createAudioPatch failed");
+-                   startRender();
+-                }
+-            } else {
+-                if (!isRendering()) {
+-                    startRender();
+-                }
++            // the render thread starts the track itself, on the chosen output
++            if (!isRendering()) {
++                startRender();
+             }
+-        }
+-    }
+-
+-    // Make sure patches count will not be 0
+-    private boolean isPatchMixerToEarphone(ArrayList<AudioPatch> patches) {
+-        int deviceCount = 0;
+-        int deviceEarphoneCount = 0;
+-
+-        if (getRecorderState() == FmRecorder.STATE_RECORDING) {
+-            // force software rendering when recording
+-            return false;
+-        }
+-
+-        if (mContext.getResources().getBoolean(R.bool.config_useSoftwareRenderingForAudio)) {
+-            Log.w(TAG, "FIXME: forcing isPatchMixerToEarphone to return false. "
+-                    + "Software rendering will be used.");
+-            return false;
+         } else {
+-            for (AudioPatch patch : patches) {
+-                AudioPortConfig[] sources = patch.sources();
+-                AudioPortConfig[] sinks = patch.sinks();
+-                AudioPortConfig sourceConfig = sources[0];
+-                AudioPortConfig sinkConfig = sinks[0];
+-                AudioPort sourcePort = sourceConfig.port();
+-                AudioPort sinkPort = sinkConfig.port();
+-                Log.d(TAG, "isPatchMixerToEarphone " + sourcePort + " ====> " + sinkPort);
+-                if (sourcePort instanceof AudioMixPort && sinkPort instanceof AudioDevicePort) {
+-                    deviceCount++;
+-                    int type = ((AudioDevicePort) sinkPort).type();
+-                    if (type == AudioSystem.DEVICE_OUT_WIRED_HEADSET ||
+-                            type == AudioSystem.DEVICE_OUT_WIRED_HEADPHONE) {
+-                        deviceEarphoneCount++;
+-                    }
+-                }
+-            }
+-            if (deviceEarphoneCount == 1 && deviceCount == deviceEarphoneCount) {
+-                return true;
+-            }
+-        }
+-        return false;
+-    }
+-
+-    // Check whether the patch (mixer -> device) is removed by native.
+-    // If no patch (mixer -> device), return true.
+-    private boolean isPatchMixerToDeviceRemoved(ArrayList<AudioPatch> patches) {
+-        boolean noMixerToDevice = true;
+-        for (AudioPatch patch : patches) {
+-            AudioPortConfig[] sources = patch.sources();
+-            AudioPortConfig[] sinks = patch.sinks();
+-            AudioPortConfig sourceConfig = sources[0];
+-            AudioPortConfig sinkConfig = sinks[0];
+-            AudioPort sourcePort = sourceConfig.port();
+-            AudioPort sinkPort = sinkConfig.port();
+-
+-            if (sourcePort instanceof AudioMixPort && sinkPort instanceof AudioDevicePort) {
+-                noMixerToDevice = false;
+-                break;
+-            }
++            stopRender();
+         }
+-        return noMixerToDevice;
+     }
+ 
+     /**
+@@ -1952,14 +1771,6 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         bundle.putInt(FmListener.KEY_RECORDING_STATE, state);
+         notifyActivityStateChanged(bundle);
+ 
+-        if (state == FmRecorder.STATE_IDLE) { // stopped recording?
+-            if (mPowerStatus == POWER_UP) { // playing?
+-                if (mAudioPatch == null) {
+-                    // maybe switch to patch if possible
+-                    startPatchOrRender();
+-                }
+-            }
+-        }
+     }
+ 
+     /**
+@@ -2191,7 +2002,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+ 
+     private void forceToHeadsetMode() {
+         if (mIsSpeakerUsed && isHeadSetIn()) {
+-            AudioSystem.setForceUse(FOR_PROPRIETARY, AudioSystem.FORCE_NONE);
++            routeAudio(false);
+             // save user's option to shared preferences.
+             FmUtils.setIsSpeakerModeOnFocusLost(mContext, true);
+         }
+diff --git a/src/com/android/fmradio/FmUtils.java b/src/com/android/fmradio/FmUtils.java
+index a24f9f8..8878e49 100644
+--- a/src/com/android/fmradio/FmUtils.java
++++ b/src/com/android/fmradio/FmUtils.java
+@@ -12,8 +12,9 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified 2026 for the SK Telecom SOL (AM-H200): no built-in antenna.
+  */
+-
+ package com.android.fmradio;
+ 
+ import android.content.Context;
+@@ -22,7 +23,6 @@ import android.content.res.Resources;
+ import android.graphics.Bitmap;
+ import android.os.Environment;
+ import android.os.StatFs;
+-import android.os.SystemProperties;
+ import android.preference.PreferenceManager;
+ import android.util.Log;
+ import android.view.View.MeasureSpec;
+@@ -291,6 +291,7 @@ public class FmUtils {
+     }
+ 
+     public static boolean hasBuiltInFmAntennaSupport() {
+-        return SystemProperties.get("ro.vendor.builtin_fm_antenna_support").equals("1");
++        // the wired headset is the antenna
++        return false;
+     }
+ }
+diff --git a/src/com/android/fmradio/views/FmScroller.java b/src/com/android/fmradio/views/FmScroller.java
+index 91dfdc6..d6e9620 100644
+--- a/src/com/android/fmradio/views/FmScroller.java
++++ b/src/com/android/fmradio/views/FmScroller.java
+@@ -12,8 +12,9 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified 2026 for the SK Telecom SOL (AM-H200): public APIs only.
+  */
+-
+ package com.android.fmradio.views;
+ 
+ import android.animation.Animator;
+@@ -29,13 +30,10 @@ import android.graphics.Canvas;
+ import android.graphics.Color;
+ import android.graphics.Paint;
+ import android.graphics.Typeface;
+-import android.hardware.display.DisplayManagerGlobal;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.util.AttributeSet;
+ import android.util.DisplayMetrics;
+-import android.view.Display;
+-import android.view.DisplayInfo;
+ import android.view.LayoutInflater;
+ import android.view.Menu;
+ import android.view.MenuItem;
+@@ -717,9 +715,7 @@ public class FmScroller extends FrameLayout {
+         }
+ 
+         private float getRefreshRate() {
+-            DisplayInfo di = DisplayManagerGlobal.getInstance().getDisplayInfo(
+-                    Display.DEFAULT_DISPLAY);
+-            return di.getMode().getRefreshRate();
++            return 60f; // the only panel of this phone runs at 60 Hz
+         }
+ 
+         public long getFrameIntervalMs() {
+@@ -1128,8 +1124,8 @@ public class FmScroller extends FrameLayout {
+             Resources res = mContext.getResources();
+             mFirstTargetHeight = res.getDimensionPixelSize(R.dimen.fm_main_header_big);
+             mSecondTargetHeight = res.getDimensionPixelSize(R.dimen.fm_main_header_small);
+-            mStatusBarHeight = res
+-                    .getDimensionPixelSize(com.android.internal.R.dimen.status_bar_height);
++            int statusBar = res.getIdentifier("status_bar_height", "dimen", "android");
++            mStatusBarHeight = statusBar == 0 ? 0 : res.getDimensionPixelSize(statusBar);
+             mFullHeight = mDisplayMetrics.heightPixels - mStatusBarHeight;
+ 
+             mFrequencyText = (TextView) findViewById(R.id.station_value);

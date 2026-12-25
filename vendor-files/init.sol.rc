@@ -1,0 +1,9 @@
+service sol-fixup /vendor/bin/sol-fixup.sh
+    user root
+    group root shell system
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+
+on property:sys.boot_completed=1
+    restart sol-fixup

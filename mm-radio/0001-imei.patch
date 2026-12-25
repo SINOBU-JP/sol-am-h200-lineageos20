@@ -1,0 +1,20 @@
+diff --git a/src/radio/radio_modem.rs b/src/radio/radio_modem.rs
+index 0937501..9bf8de0 100644
+--- a/src/radio/radio_modem.rs
++++ b/src/radio/radio_modem.rs
+@@ -143,12 +143,9 @@ impl IRadioModemAsyncServer for RadioModem {
+     async fn getDeviceIdentity(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
+         let imei: Result<String, Error> = try {
+-            let shared = shared!(&self);
+-            if shared.sim_proxy.is_none() {
+-                return okay!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
+-            }
+-            let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
+-            sim_proxy.sim_identifier().await?
++            let modem_proxy =
++                shared!(&self).modem_proxy.as_ref().ok_or(Error::noneopt())?.clone();
++            modem_proxy.equipment_identifier().await?
+         };
+         let imei = imei?;
+         okay!(&self, serial, getDeviceIdentityResponse, imei.as_str(), "00", "00", "00")
